@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"io"
 	"log/slog"
 	"sync/atomic"
 	"testing"
@@ -521,6 +522,84 @@ func TestComponent_ScanStopsAfterFirstBatch(t *testing.T) {
 	<-scanned
 	require.EqualValues(t, 51, h.counter(t, metricStaleChecks, resQueued))
 	require.EqualValues(t, 1, h.counter(t, metricStaleChecks, resDropped))
+	close(release)
+	require.NoError(t, h.c.Shutdown(context.Background()))
+}
+
+// Проверяет, что завершение старой задачи не стирает отметку новой
+func TestComponent_CancelDuringPushThenRequeue(t *testing.T) {
+	h := newHarness(t, 1, 2)
+	a := model.StaleTrip{ID: uuid.New(), DriverID: uuid.New()}
+	started, release := make(chan struct{}), make(chan struct{})
+	gomock.InOrder(
+		h.push.EXPECT().RequestPosition(gomock.Any(), a.ID, a.DriverID).
+			DoAndReturn(func(context.Context, uuid.UUID, uuid.UUID) error {
+				started <- struct{}{}
+				<-release
+				return nil
+			}),
+		h.push.EXPECT().RequestPosition(gomock.Any(), a.ID, a.DriverID).Return(nil),
+	)
+	scanned := make(chan struct{})
+	h.scans(scanned, []model.StaleTrip{a}, []model.StaleTrip{a}, nil)
+	h.ticker.tick(t)
+	<-started // первая задача в пуше
+	h.c.Cancel(a.ID)
+	h.ticker.tick(t) // поездка не дубликат, ставится заново
+	h.ticker.tick(t)
+	<-scanned
+	close(release)
+	require.NoError(t, h.c.Shutdown(context.Background()))
+	require.EqualValues(t, 2, h.counter(t, metricStaleChecks, resQueued))
+	require.EqualValues(t, 2, h.counter(t, metricRequests, resSuccess))
+	require.EqualValues(t, 0, h.counter(t, metricRequests, resDropped))
+}
+
+// Проверяет что воркеры пустого пула выходят по отмене родительского контекста без Shutdown
+func TestComponent_ParentContextCancelStopsIdleWorkers(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	c, err := positions.New(positions.Config{
+		CheckInterval: time.Hour, StaleAfter: time.Minute,
+		Workers: 2, QueueSize: 2, PushTimeout: time.Second, BatchSize: 100,
+	}, NewMockstaleTrips(ctrl), NewMockpushGateway(ctrl), slog.New(slog.NewJSONHandler(io.Discard, nil)),
+		func(time.Duration) positions.Ticker { return &fakeTicker{ch: make(chan time.Time)} })
+	require.NoError(t, err)
+	c.Start(ctx)
+	cancel()
+	goleak.VerifyNone(t)
+}
+
+// Проверяет, что вытеснение не дает второй исход в stale_checks
+func TestComponent_EvictionCountsSingleStaleCheck(t *testing.T) {
+	h := newHarness(t, 1, 1)
+	now := time.Now()
+	blocker := model.StaleTrip{ID: uuid.New(), DriverID: uuid.New(), LastAt: now}
+	fresh := model.StaleTrip{ID: uuid.New(), DriverID: uuid.New(), LastAt: now.Add(-time.Minute)}
+	older := model.StaleTrip{ID: uuid.New(), DriverID: uuid.New(), LastAt: now.Add(-time.Hour)}
+
+	started, release := make(chan struct{}), make(chan struct{})
+	h.push.EXPECT().RequestPosition(gomock.Any(), blocker.ID, gomock.Any()).
+		DoAndReturn(func(context.Context, uuid.UUID, uuid.UUID) error {
+			close(started)
+			<-release
+			return nil
+		})
+	h.push.EXPECT().RequestPosition(gomock.Any(), older.ID, gomock.Any()).Return(nil)
+
+	scanned := make(chan struct{})
+	h.scans(scanned, []model.StaleTrip{blocker}, []model.StaleTrip{fresh, older}, nil)
+
+	h.ticker.tick(t)
+	<-started // воркер занят, очередь из одного слота свободна
+	h.ticker.tick(t)
+	h.ticker.tick(t)
+	<-scanned
+
+	require.EqualValues(t, 3, h.counter(t, metricStaleChecks, resQueued))
+	require.EqualValues(t, 0, h.counter(t, metricStaleChecks, resDropped))
+	require.EqualValues(t, 1, h.counter(t, metricRequests, resDropped)) // вытесненная fresh
+
 	close(release)
 	require.NoError(t, h.c.Shutdown(context.Background()))
 }

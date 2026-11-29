@@ -60,6 +60,7 @@ func (q *priorityQueue) Pop() any {
 type task struct {
 	trip model.StaleTrip
 	link trace.SpanContext // спан проверки, связь через span link
+	seq  uint64            // номер постановки, отличает задачу от повторной постановки той же поездки
 }
 
 type Component struct {
@@ -74,7 +75,8 @@ type Component struct {
 	cond          *sync.Cond
 	closed        bool
 	mu            sync.Mutex
-	pending       map[uuid.UUID]struct{} // в очереди: сканер, воркеры и хендлеры координат
+	nextSeq       uint64
+	pending       map[uuid.UUID]uint64 // поездка - seq актуальной задачи: сканер, воркеры и хендлеры координат
 	scannerCancel context.CancelFunc
 	scannerDone   chan struct{}
 	workersCancel context.CancelFunc
@@ -191,7 +193,7 @@ func New(cfg Config, trips staleTrips, push pushGateway, log *slog.Logger, newTi
 		newTicker:   newTicker,
 		tracer:      otel.Tracer("trip-service/positions"),
 		queue:       make(priorityQueue, 0, cfg.QueueSize),
-		pending:     make(map[uuid.UUID]struct{}),
+		pending:     make(map[uuid.UUID]uint64),
 		scannerDone: make(chan struct{}),
 		workersDone: make(chan struct{}),
 	}
@@ -215,10 +217,12 @@ func (c *Component) Start(ctx context.Context) {
 	workersCtx, workersCancel := context.WithCancel(ctx)
 	c.workersCancel = workersCancel
 
-	// отмена контекста должна разбудить воркеров, ждущих на cond
+	// отмена контекста будит воркеров на cond, Broadcast под тем же мьютексом, что и проверка в next, иначе пробуждение можно потерять
 	go func() {
 		<-workersCtx.Done()
+		c.mu.Lock()
 		c.cond.Broadcast()
+		c.mu.Unlock()
 	}()
 
 	var wg sync.WaitGroup
@@ -269,7 +273,6 @@ func (c *Component) Shutdown(ctx context.Context) error {
 		return nil
 	case <-ctx.Done():
 		c.workersCancel()
-		c.cond.Broadcast()
 		<-c.workersDone
 		c.log.WarnContext(ctx, "position workers stopped by timeout", slog.Any("err", ctx.Err()))
 		return fmt.Errorf("drain position workers: %w", ctx.Err())
@@ -343,16 +346,18 @@ func (c *Component) enqueue(ctx context.Context, t task) string {
 			return resultDropped
 		}
 		// вытесненная молчит меньше всех и попадет в выборку на следующем тике
+		// в stale_checks идет только исход новой постановки queued
 		evicted := c.queue[worst]
 		heap.Remove(&c.queue, worst)
 		delete(c.pending, evicted.trip.ID)
-		c.metrics.staleCheck(ctx, resultDropped)
 		c.metrics.request(ctx, resultDropped)
 		c.log.WarnContext(ctx, "position request evicted from queue",
 			slog.String(attrTripID, evicted.trip.ID.String()))
 	}
+	c.nextSeq++
+	t.seq = c.nextSeq
 	heap.Push(&c.queue, t)
-	c.pending[t.trip.ID] = struct{}{}
+	c.pending[t.trip.ID] = t.seq
 	c.cond.Signal()
 	c.metrics.staleCheck(ctx, resultQueued)
 	return resultQueued
@@ -369,14 +374,15 @@ func (c *Component) freshestIndex() int {
 	return worst
 }
 
-// ждет задачу, при закрытой и пустой очереди возвращает false
-func (c *Component) next() (task, bool) {
+// ждет задачу, при отмене контекста либо закрытой и пустой очереди возвращает false
+func (c *Component) next(ctx context.Context) (task, bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	for c.queue.Len() == 0 && !c.closed {
+	for c.queue.Len() == 0 && !c.closed && ctx.Err() == nil {
 		c.cond.Wait()
 	}
-	if c.queue.Len() == 0 {
+	// принудительная отмена важнее остатка очереди
+	if ctx.Err() != nil || c.queue.Len() == 0 {
 		return task{}, false
 	}
 	return heap.Pop(&c.queue).(task), true
@@ -384,20 +390,21 @@ func (c *Component) next() (task, bool) {
 
 func (c *Component) runWorker(ctx context.Context) {
 	for {
-		t, ok := c.next()
-		if !ok || ctx.Err() != nil {
-			return // очередь закрыта и пуста — доработали все
+		t, ok := c.next(ctx)
+		if !ok {
+			return // отмена либо очередь закрыта и пуста
 		}
 		c.process(ctx, t)
 	}
 }
 
 func (c *Component) process(ctx context.Context, t task) {
+	// задача актуальна, только если в pending лежит ее seq, после Cancel и повторной постановки там seq новой задачи
 	c.mu.Lock()
-	_, queued := c.pending[t.trip.ID]
+	seq, queued := c.pending[t.trip.ID]
 	c.mu.Unlock()
-	if !queued {
-		// координата пришла, пока задача лежала в очереди
+	if !queued || seq != t.seq {
+		// координата пришла, пока задача лежала в очереди или уже была у воркера
 		c.metrics.request(ctx, resultDropped)
 		return
 	}
@@ -424,8 +431,10 @@ func (c *Component) process(ctx context.Context, t task) {
 	c.metrics.request(ctx, result)
 	c.metrics.observeDuration(ctx, result, time.Since(start).Seconds())
 
-	// запись убираем после обработки
+	// запись убираем после обработки, но только свою
 	c.mu.Lock()
-	delete(c.pending, t.trip.ID)
+	if c.pending[t.trip.ID] == t.seq {
+		delete(c.pending, t.trip.ID)
+	}
 	c.mu.Unlock()
 }

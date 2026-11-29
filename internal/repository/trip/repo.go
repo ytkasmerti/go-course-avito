@@ -272,13 +272,14 @@ func (r *Repo) ListStale(ctx context.Context, staleAfter time.Duration, after *m
 }
 
 // Вызывается внутри TxManager, UPDATE и INSERT в одной транзакции
-// Старая координата не состаривает поездку, сравнение в самом UPDATE
+// UPDATE срабатывает для любой точки активной поездки, поэтому всегда берет блокировку строки до конца транзакции
+// GREATEST не дает старой точке состарить поездку, сравнение в самом запросе
+// параллельный SaveFinished ждет коммита и не успевает вклиниться между UPDATE и INSERT
 func (r *Repo) SavePosition(ctx context.Context, p model.Position) (*model.Position, error) {
 	update := sq.Update(tableTrips).
-		Set("last_position_at", p.RecordedAt).
+		Set("last_position_at", sq.Expr("GREATEST(last_position_at, ?)", p.RecordedAt)).
 		Set("updated_at", sq.Expr("now()")).
 		Where(sq.Eq{"id": p.TripID, colStatus: string(domaintrip.StatusActive)}).
-		Where("(last_position_at IS NULL OR last_position_at < ?)", p.RecordedAt).
 		PlaceholderFormat(sq.Dollar)
 	sql, args, err := update.ToSql()
 	if err != nil {
@@ -289,14 +290,15 @@ func (r *Repo) SavePosition(ctx context.Context, p model.Position) (*model.Posit
 		return nil, fmt.Errorf("update last_position_at: %w", err)
 	}
 	if tag.RowsAffected() == 0 {
-		// ноль строк - поездки нет, она завершена  либо координата опоздала
+		// ноль строк - поездки нет либо она завершена, опоздавшая координата не попадает
 		status, err := r.tripStatus(ctx, p.TripID)
 		if err != nil {
 			return nil, err
 		}
-		if status != string(domaintrip.StatusActive) {
-			return nil, domaintrip.ErrTripCompleted
+		if status == string(domaintrip.StatusActive) {
+			return nil, fmt.Errorf("update last_position_at: no rows for active trip %s", p.TripID)
 		}
+		return nil, domaintrip.ErrTripCompleted
 	}
 	insert := sq.Insert(tablePositions).
 		Columns("trip_id", "latitude", "longitude", "recorded_at").
