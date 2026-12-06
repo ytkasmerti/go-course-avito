@@ -603,3 +603,27 @@ func TestComponent_EvictionCountsSingleStaleCheck(t *testing.T) {
 	close(release)
 	require.NoError(t, h.c.Shutdown(context.Background()))
 }
+
+// Проверяет, что ожидание застрявшего сканера укладывается в общий бюджет остановки
+func TestComponent_ShutdownBoundsScannerWait(t *testing.T) {
+	h := newHarness(t, 1, 2)
+	started, release := make(chan struct{}), make(chan struct{})
+	t.Cleanup(func() { close(release) }) // иначе сканер останется висеть после теста
+
+	h.trips.EXPECT().ListStale(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).
+		DoAndReturn(func(context.Context, time.Duration, *model.StaleCursor, int) ([]model.StaleTrip, error) {
+			close(started)
+			<-release // сканер застрял и на ctx не смотрит
+			return nil, nil
+		}).AnyTimes()
+
+	h.ticker.tick(t)
+	<-started
+
+	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	err := h.c.Shutdown(ctx)
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+	require.Less(t, time.Since(start), time.Second)
+}

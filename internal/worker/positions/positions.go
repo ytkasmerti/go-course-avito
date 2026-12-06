@@ -259,9 +259,16 @@ func (c *Component) Cancel(tripID uuid.UUID) {
 }
 
 // останавливает сканер, воркеры дорабатывают очередь в рамках ctx, по его истечении принудительная отмена
+// ожидание сканера входит в тот же бюджет, застрявшая выборка не держит остановку дольше дедлайна
 func (c *Component) Shutdown(ctx context.Context) error {
 	c.scannerCancel()
-	<-c.scannerDone
+	var err error
+	select {
+	case <-c.scannerDone:
+	case <-ctx.Done():
+		c.log.WarnContext(ctx, "position scanner stopped by timeout", slog.Any("err", ctx.Err()))
+		err = fmt.Errorf("stop position scanner: %w", ctx.Err())
+	}
 	c.mu.Lock()
 	c.closed = true
 	c.cond.Broadcast()
@@ -270,7 +277,7 @@ func (c *Component) Shutdown(ctx context.Context) error {
 	defer c.log.InfoContext(ctx, "position workers stopped")
 	select {
 	case <-c.workersDone:
-		return nil
+		return err
 	case <-ctx.Done():
 		c.workersCancel()
 		<-c.workersDone
