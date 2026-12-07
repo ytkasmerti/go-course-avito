@@ -10,17 +10,19 @@ import (
 )
 
 const (
-	envMaxConns  = "DATABASE_MAX_CONNS"
-	envMinConns  = "DATABASE_MIN_CONNS"
-	envWorkers   = "POSITION_WORKERS"
-	envQueueSize = "POSITION_QUEUE_SIZE"
-	envBatchSize = "POSITION_SCAN_BATCH_SIZE"
+	envMaxConns       = "DATABASE_MAX_CONNS"
+	envMinConns       = "DATABASE_MIN_CONNS"
+	envWorkers        = "POSITION_WORKERS"
+	envQueueSize      = "POSITION_QUEUE_SIZE"
+	envBatchSize      = "POSITION_SCAN_BATCH_SIZE"
+	envBrokers        = "BROKER_BROKERS"
+	envPublishTimeout = "BROKER_PUBLISH_TIMEOUT"
 )
 
 var durationVars = []string{
 	"SHUTDOWN_TIMEOUT", "DATABASE_MAX_CONN_LIFETIME", "DATABASE_CONNECT_TIMEOUT", "DATABASE_QUERY_TIMEOUT",
 	"HTTP_READ_TIMEOUT", "HTTP_READ_HEADER_TIMEOUT", "HTTP_WRITE_TIMEOUT", "HTTP_IDLE_TIMEOUT",
-	"POSITION_CHECK_INTERVAL", "POSITION_STALE_AFTER", "PUSH_REQUEST_TIMEOUT",
+	"POSITION_CHECK_INTERVAL", "POSITION_STALE_AFTER", "PUSH_REQUEST_TIMEOUT", envPublishTimeout,
 }
 
 func validEnv() map[string]string {
@@ -39,6 +41,7 @@ func validEnv() map[string]string {
 		"DATABASE_CONNECT_TIMEOUT":   "5s",
 		"DATABASE_QUERY_TIMEOUT":     "3s",
 		"PUSH_GRPC_ADDR":             "localhost:9095",
+		"BROKER_BROKERS":             envBrokers,
 	}
 }
 
@@ -152,4 +155,24 @@ func TestLoad_GRPCAddr(t *testing.T) {
 	cfg, err = load(t, map[string]string{"GRPC_ADDR": ":9999"})
 	require.NoError(t, err)
 	require.Equal(t, ":9999", cfg.GRPCAddr)
+}
+
+// Проверяет настройки брокера, BROKER_BROKERS обязателен и разбирается списком, остальное имеет дефолты
+func TestLoad_Broker(t *testing.T) {
+	cfg, err := load(t, map[string]string{
+		envBrokers: "a:1, b:2", "TRIP_EVENTS_TOPIC": "", envPublishTimeout: "",
+	})
+	require.NoError(t, err)
+	require.Equal(t, []string{"a:1", "b:2"}, cfg.BrokerBrokers)
+	require.Equal(t, "trip.events.v1", cfg.TripEventsTopic)
+	require.Equal(t, 3*time.Second, cfg.BrokerPublishTimeout)
+
+	_, err = load(t, map[string]string{envBrokers: ""})
+	require.ErrorContains(t, err, envBrokers)
+}
+
+// Проверяет нижнюю границу таймаута публикации, franz-go не принимает меньше секунды
+func TestLoad_PublishTimeoutAtLeastSecond(t *testing.T) {
+	_, err := load(t, map[string]string{envPublishTimeout: "500ms"})
+	require.ErrorContains(t, err, envPublishTimeout)
 }

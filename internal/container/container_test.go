@@ -16,7 +16,13 @@ func (p blockingPool) Close() { <-p.release }
 func TestContainer_Shutdown_ClosesPool(t *testing.T) {
 	release := make(chan struct{})
 	close(release)
-	c := &Container{shutdown: func(context.Context) error { return nil }, pool: blockingPool{release: release}, workers: nopWorkers{}, push: nopPush{}}
+	c := &Container{
+		shutdown: func(context.Context) error { return nil },
+		pool:     blockingPool{release: release},
+		workers:  nopWorkers{},
+		push:     nopPush{},
+		producer: nopPush{},
+	}
 
 	require.NoError(t, c.Shutdown(context.Background()))
 }
@@ -25,7 +31,13 @@ func TestContainer_Shutdown_ClosesPool(t *testing.T) {
 func TestContainer_Shutdown_BoundedWhenPoolCloseBlocks(t *testing.T) {
 	release := make(chan struct{})
 	t.Cleanup(func() { close(release) })
-	c := &Container{shutdown: func(context.Context) error { return nil }, pool: blockingPool{release: release}, workers: nopWorkers{}, push: nopPush{}}
+	c := &Container{
+		shutdown: func(context.Context) error { return nil },
+		pool:     blockingPool{release: release},
+		workers:  nopWorkers{},
+		push:     nopPush{},
+		producer: nopPush{},
+	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
 	defer cancel()
@@ -55,7 +67,11 @@ type orderPush struct{ order *[]string }
 
 func (p orderPush) Close() { *p.order = append(*p.order, "push") }
 
-// Проверяет порядок остановки: воркеры - клиент пушей - пул - телеметрия
+type orderProducer struct{ order *[]string }
+
+func (p orderProducer) Close() { *p.order = append(*p.order, "kafka") }
+
+// Проверяет порядок остановки: воркеры - клиент пушей - producer - пул - телеметрия
 func TestContainer_Shutdown_Order(t *testing.T) {
 	var order []string
 	release := make(chan struct{})
@@ -68,7 +84,8 @@ func TestContainer_Shutdown_Order(t *testing.T) {
 			order = append(order, "telemetry")
 			return nil
 		},
+		producer: orderProducer{&order},
 	}
 	require.NoError(t, c.Shutdown(context.Background()))
-	require.Equal(t, []string{"workers", "push", "telemetry"}, order)
+	require.Equal(t, []string{"workers", "push", "kafka", "telemetry"}, order)
 }

@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"strconv"
+	"strings"
 	"time"
 )
 
@@ -29,6 +30,9 @@ type Config struct {
 	PushGRPCAddr            string
 	PushRequestTimeout      time.Duration
 	PositionScanBatchSize   int
+	BrokerBrokers           []string
+	TripEventsTopic         string
+	BrokerPublishTimeout    time.Duration
 }
 
 func Load() (*Config, error) {
@@ -134,6 +138,16 @@ func Load() (*Config, error) {
 
 	grpcAddr := envString("GRPC_ADDR", ":9091")
 
+	brokers := envList("BROKER_BROKERS")
+	if len(brokers) == 0 {
+		return nil, fmt.Errorf("BROKER_BROKERS is required")
+	}
+	eventsTopic := envString("TRIP_EVENTS_TOPIC", "trip.events.v1")
+	publishTimeout, err := envDuration("BROKER_PUBLISH_TIMEOUT", 3*time.Second)
+	if err != nil {
+		return nil, err
+	}
+
 	cfg := &Config{
 		HTTPAddr:                httpAddr,
 		DatabaseURL:             dbURL,
@@ -156,6 +170,9 @@ func Load() (*Config, error) {
 		PushGRPCAddr:            pushAddr,
 		PushRequestTimeout:      pushTimeout,
 		PositionScanBatchSize:   scanBatchSize,
+		BrokerBrokers:           brokers,
+		TripEventsTopic:         eventsTopic,
+		BrokerPublishTimeout:    publishTimeout,
 	}
 
 	if err := cfg.validate(); err != nil {
@@ -181,6 +198,7 @@ func (c *Config) validate() error {
 		{"POSITION_CHECK_INTERVAL", c.PositionCheckInterval},
 		{"POSITION_STALE_AFTER", c.PositionStaleAfter},
 		{"PUSH_REQUEST_TIMEOUT", c.PushRequestTimeout},
+		{"BROKER_PUBLISH_TIMEOUT", c.BrokerPublishTimeout},
 	}
 
 	for _, d := range durations {
@@ -212,6 +230,11 @@ func (c *Config) validate() error {
 
 	if c.PositionScanBatchSize <= 0 {
 		return fmt.Errorf("POSITION_SCAN_BATCH_SIZE must be > 0, got %d", c.PositionScanBatchSize)
+	}
+
+	// franz-go не принимает таймаут доставки меньше секунды
+	if c.BrokerPublishTimeout < time.Second {
+		return fmt.Errorf("BROKER_PUBLISH_TIMEOUT must be >= 1s, got %s", c.BrokerPublishTimeout)
 	}
 
 	return nil
@@ -246,4 +269,15 @@ func envString(name, def string) string {
 		return v
 	}
 	return def
+}
+
+// Список через запятую, BROKER_BROKERS=host1:9092,host2:9092
+func envList(name string) []string {
+	var res []string
+	for _, p := range strings.Split(os.Getenv(name), ",") {
+		if p = strings.TrimSpace(p); p != "" {
+			res = append(res, p)
+		}
+	}
+	return res
 }

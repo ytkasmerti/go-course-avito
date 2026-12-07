@@ -15,14 +15,16 @@ type Usecase struct {
 	repo    tripRepository
 	tx      txManager
 	metrics businessMetrics
+	events  eventPublisher
 	log     *slog.Logger
 }
 
-func New(repo tripRepository, tx txManager, metrics businessMetrics, log *slog.Logger) *Usecase {
+func New(repo tripRepository, tx txManager, metrics businessMetrics, events eventPublisher, log *slog.Logger) *Usecase {
 	return &Usecase{
 		repo:    repo,
 		tx:      tx,
 		metrics: metrics,
+		events:  events,
 		log:     log,
 	}
 }
@@ -50,5 +52,11 @@ func (u *Usecase) Do(ctx context.Context, id uuid.UUID) (*model.Trip, error) {
 
 	u.metrics.IncCompleted(ctx)
 	u.log.InfoContext(ctx, "trip completed", slog.String("trip_id", finished.ID.String()))
+	// Событие уходит после коммита, ошибка публикации не откатывает завершенную поездку, событие может потеряться
+	// Отмена запроса клиентом не должна обрывать публикацию, поэтому контекст без отмены, но с трассировкой
+	if err := u.events.PublishTripCompleted(context.WithoutCancel(ctx), finished); err != nil {
+		u.log.ErrorContext(ctx, "publish trip completed event failed",
+			slog.String("trip_id", finished.ID.String()), slog.Any("err", err))
+	}
 	return finished, nil
 }

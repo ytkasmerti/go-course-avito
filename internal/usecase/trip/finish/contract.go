@@ -23,4 +23,8 @@ type (
 	businessMetrics interface {
 		IncCompleted(ctx context.Context)
 	}
+
+	eventPublisher interface {
+		PublishTripCompleted(ctx context.Context, t *model.Trip) error
+	}
 )
