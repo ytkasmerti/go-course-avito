@@ -13,6 +13,7 @@ import (
 	"go.uber.org/mock/gomock"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/types/known/timestamppb"
 
 	domaintrip "github.com/ytkasmerti/go-course-avito/internal/domain/trip"
 	tripv1 "github.com/ytkasmerti/go-course-avito/internal/generated/trip/v1"
@@ -79,5 +80,18 @@ func TestHandler_ErrorCodes(t *testing.T) {
 			_, err := h.Handle(context.Background(), &tripv1.ListPositionsRequest{TripId: uuid.NewString()})
 			require.Equal(t, tt.want, status.Code(err))
 		})
+	}
+}
+
+// Проверяет, что фильтры from, to и limit из контракта не игнорируются молча, а отклоняются
+func TestHandler_FiltersNotSupported(t *testing.T) {
+	h, _ := newHandler(t)
+	for _, req := range []*tripv1.ListPositionsRequest{
+		{TripId: uuid.NewString(), From: timestamppb.Now()},
+		{TripId: uuid.NewString(), To: timestamppb.Now()},
+		{TripId: uuid.NewString(), Limit: 10},
+	} {
+		_, err := h.Handle(context.Background(), req)
+		require.Equal(t, codes.InvalidArgument, status.Code(err))
 	}
 }

@@ -25,7 +25,8 @@ type Config struct {
 	PositionStaleAfter      time.Duration
 	PositionWorkers         int
 	PositionQueueSize       int
-	PushHTTPURL             string
+	GRPCAddr                string
+	PushGRPCAddr            string
 	PushRequestTimeout      time.Duration
 	PositionScanBatchSize   int
 }
@@ -46,9 +47,9 @@ func Load() (*Config, error) {
 		return nil, fmt.Errorf("LOG_LEVEL is required")
 	}
 
-	pushURL := os.Getenv("PUSH_HTTP_URL")
-	if pushURL == "" {
-		return nil, fmt.Errorf("PUSH_HTTP_URL is required")
+	pushAddr := os.Getenv("PUSH_GRPC_ADDR")
+	if pushAddr == "" {
+		return nil, fmt.Errorf("PUSH_GRPC_ADDR is required")
 	}
 
 	shutdownTimeout, err := time.ParseDuration(os.Getenv("SHUTDOWN_TIMEOUT"))
@@ -131,6 +132,8 @@ func Load() (*Config, error) {
 		return nil, err
 	}
 
+	grpcAddr := envString("GRPC_ADDR", ":9091")
+
 	cfg := &Config{
 		HTTPAddr:                httpAddr,
 		DatabaseURL:             dbURL,
@@ -149,7 +152,8 @@ func Load() (*Config, error) {
 		PositionStaleAfter:      staleAfter,
 		PositionWorkers:         workers,
 		PositionQueueSize:       queueSize,
-		PushHTTPURL:             pushURL,
+		GRPCAddr:                grpcAddr,
+		PushGRPCAddr:            pushAddr,
 		PushRequestTimeout:      pushTimeout,
 		PositionScanBatchSize:   scanBatchSize,
 	}
@@ -235,4 +239,11 @@ func envInt(name string, def int) (int, error) {
 		return 0, fmt.Errorf("parse %s: %w", name, err)
 	}
 	return n, nil
+}
+
+func envString(name, def string) string {
+	if v := os.Getenv(name); v != "" {
+		return v
+	}
+	return def
 }

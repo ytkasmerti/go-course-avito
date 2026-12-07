@@ -38,7 +38,7 @@ func validEnv() map[string]string {
 		"DATABASE_MAX_CONN_LIFETIME": "30m",
 		"DATABASE_CONNECT_TIMEOUT":   "5s",
 		"DATABASE_QUERY_TIMEOUT":     "3s",
-		"PUSH_HTTP_URL":              "http://localhost:8090",
+		"PUSH_GRPC_ADDR":             "localhost:9095",
 	}
 }
 
@@ -107,7 +107,7 @@ func TestLoad_InvalidPoolSizes(t *testing.T) {
 	}
 }
 
-// Проверяет дефолты работы 3 и обязательность PUSH_HTTP_URL
+// Проверяет дефолты работы 3 и обязательность PUSH_GRPC_ADDR
 func TestLoad_PositionDefaults(t *testing.T) {
 	cfg, err := load(t, map[string]string{
 		"POSITION_CHECK_INTERVAL": "", "POSITION_STALE_AFTER": "", "PUSH_REQUEST_TIMEOUT": "",
@@ -121,8 +121,8 @@ func TestLoad_PositionDefaults(t *testing.T) {
 	require.Equal(t, 100, cfg.PositionQueueSize)
 	require.Equal(t, 100, cfg.PositionScanBatchSize)
 
-	_, err = load(t, map[string]string{"PUSH_HTTP_URL": ""})
-	require.ErrorContains(t, err, "PUSH_HTTP_URL")
+	_, err = load(t, map[string]string{"PUSH_GRPC_ADDR": ""})
+	require.ErrorContains(t, err, "PUSH_GRPC_ADDR")
 }
 
 // Проверяет ошибки размеров пула воркеров и очереди
@@ -142,4 +142,14 @@ func TestLoad_InvalidPositionSizes(t *testing.T) {
 			require.ErrorContains(t, err, tt.variable)
 		})
 	}
+}
+
+// Проверяет дефолт GRPC_ADDR и его переопределение
+func TestLoad_GRPCAddr(t *testing.T) {
+	cfg, err := load(t, map[string]string{"GRPC_ADDR": ""})
+	require.NoError(t, err)
+	require.Equal(t, ":9091", cfg.GRPCAddr)
+	cfg, err = load(t, map[string]string{"GRPC_ADDR": ":9999"})
+	require.NoError(t, err)
+	require.Equal(t, ":9999", cfg.GRPCAddr)
 }

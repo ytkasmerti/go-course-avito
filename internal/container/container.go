@@ -11,6 +11,12 @@ import (
 	"github.com/ytkasmerti/go-course-avito/internal/config"
 	"github.com/ytkasmerti/go-course-avito/internal/gateway/push"
 	api "github.com/ytkasmerti/go-course-avito/internal/generated"
+	grpcserver "github.com/ytkasmerti/go-course-avito/internal/grpc/server"
+	grpcAddPosition "github.com/ytkasmerti/go-course-avito/internal/grpc/trip/addposition"
+	grpcCreate "github.com/ytkasmerti/go-course-avito/internal/grpc/trip/create"
+	grpcFinish "github.com/ytkasmerti/go-course-avito/internal/grpc/trip/finish"
+	grpcGet "github.com/ytkasmerti/go-course-avito/internal/grpc/trip/get"
+	grpcListPositions "github.com/ytkasmerti/go-course-avito/internal/grpc/trip/listpositions"
 	"github.com/ytkasmerti/go-course-avito/internal/http/domainerror"
 	"github.com/ytkasmerti/go-course-avito/internal/http/middleware"
 	positionHandler "github.com/ytkasmerti/go-course-avito/internal/http/position"
@@ -31,6 +37,7 @@ import (
 
 type Container struct {
 	Handler  http.Handler
+	GRPC     *grpcserver.GRPC
 	Logger   *slog.Logger
 	shutdown func(context.Context) error
 	pool     interface{ Close() }
@@ -78,7 +85,12 @@ func New(ctx context.Context, cfg config.Config) (*Container, error) {
 	}
 	router.Use(chain...)
 
-	pushClient := push.New(cfg.PushHTTPURL, cfg.PushRequestTimeout)
+	pushClient, err := push.New(cfg.PushGRPCAddr, cfg.PushRequestTimeout)
+	if err != nil {
+		pool.Close()
+		_ = tel.Shutdown(ctx)
+		return nil, fmt.Errorf("init push client: %w", err)
+	}
 	workers, err := positions.New(positions.Config{
 		CheckInterval: cfg.PositionCheckInterval,
 		StaleAfter:    cfg.PositionStaleAfter,
@@ -105,11 +117,27 @@ func New(ctx context.Context, cfg config.Config) (*Container, error) {
 		ErrorHandlerFunc: domainerror.InvalidParam,
 	})
 
+	// gRPC работает над теми же usecase, что и HTTP
+	grpcSrv, err := grpcserver.NewGRPC(tel.Logger, grpcserver.New(
+		grpcCreate.New(createUsecase, tel.Logger),
+		grpcGet.New(getUsecase, tel.Logger),
+		grpcFinish.New(finishUsecase, tel.Logger),
+		grpcAddPosition.New(savePositionUsecase, tel.Logger),
+		grpcListPositions.New(listPositionUsecase, tel.Logger),
+	))
+	if err != nil {
+		pushClient.Close()
+		pool.Close()
+		_ = tel.Shutdown(ctx)
+		return nil, fmt.Errorf("init grpc server: %w", err)
+	}
+
 	// фоновый опрос живет своим контекстом
 	workers.Start(context.WithoutCancel(ctx))
 
 	return &Container{
 		Handler:  router,
+		GRPC:     grpcSrv,
 		Logger:   tel.Logger,
 		shutdown: tel.Shutdown,
 		pool:     pool,
