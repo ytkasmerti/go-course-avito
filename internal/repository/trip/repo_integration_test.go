@@ -457,3 +457,30 @@ func TestPool_Telemetry_ExportsDBAttributes(t *testing.T) {
 	require.Contains(t, points, insertTripsAttrs(""))
 	require.Contains(t, points, insertTripsAttrs(pgUniqueViolation))
 }
+
+// Проверяет inbox, первая запись command_id проходит, повтор сообщает, что команда уже обработана
+func TestRepo_ProcessedCommands(t *testing.T) {
+	pool := newPool(t)
+	repo := repoTrip.New(pool, testQueryTimeout)
+	ctx := context.Background()
+	tr := newTrip(uuid.New())
+	cleanup(t, pool, tr.ID)
+	require.NoError(t, repo.Create(ctx, tr))
+	commandID := uuid.New()
+
+	done, err := repo.IsCommandProcessed(ctx, commandID)
+	require.NoError(t, err)
+	require.False(t, done)
+
+	inserted, err := repo.MarkCommandProcessed(ctx, commandID, tr.ID)
+	require.NoError(t, err)
+	require.True(t, inserted)
+
+	inserted, err = repo.MarkCommandProcessed(ctx, commandID, tr.ID)
+	require.NoError(t, err)
+	require.False(t, inserted)
+
+	done, err = repo.IsCommandProcessed(ctx, commandID)
+	require.NoError(t, err)
+	require.True(t, done)
+}

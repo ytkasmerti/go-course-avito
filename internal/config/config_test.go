@@ -176,3 +176,18 @@ func TestLoad_PublishTimeoutAtLeastSecond(t *testing.T) {
 	_, err := load(t, map[string]string{envPublishTimeout: "500ms"})
 	require.ErrorContains(t, err, envPublishTimeout)
 }
+
+// Проверяет дефолты consumer и переопределение через окружение
+func TestLoad_ConsumerSettings(t *testing.T) {
+	cfg, err := load(t, map[string]string{
+		"TRIP_COMMANDS_TOPIC": "", "TRIP_COMMANDS_DLQ_TOPIC": "", "CONSUMER_GROUP": "",
+	})
+	require.NoError(t, err)
+	require.Equal(t, "trip.commands.v1", cfg.TripCommandsTopic)
+	require.Equal(t, "trip.commands.v1.dlq", cfg.TripCommandsDLQTopic)
+	require.Equal(t, "trip-service", cfg.ConsumerGroup)
+
+	cfg, err = load(t, map[string]string{"CONSUMER_GROUP": "other"})
+	require.NoError(t, err)
+	require.Equal(t, "other", cfg.ConsumerGroup)
+}

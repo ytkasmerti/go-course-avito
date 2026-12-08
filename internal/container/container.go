@@ -9,6 +9,7 @@ import (
 	"github.com/go-chi/chi/v5"
 
 	"github.com/ytkasmerti/go-course-avito/internal/config"
+	"github.com/ytkasmerti/go-course-avito/internal/consumer/tripcommands"
 	"github.com/ytkasmerti/go-course-avito/internal/gateway/push"
 	api "github.com/ytkasmerti/go-course-avito/internal/generated"
 	grpcserver "github.com/ytkasmerti/go-course-avito/internal/grpc/server"
@@ -40,6 +41,7 @@ import (
 type Container struct {
 	Handler  http.Handler
 	GRPC     *grpcserver.GRPC
+	Consumer *kafka.Consumer
 	Logger   *slog.Logger
 	shutdown func(context.Context) error
 	pool     interface{ Close() }
@@ -149,11 +151,28 @@ func New(ctx context.Context, cfg config.Config) (*Container, error) {
 		return nil, fmt.Errorf("init grpc server: %w", err)
 	}
 
+	commandsHandler, err := tripcommands.New(createUsecase, repo, txManager, kafkaProducer, cfg.TripCommandsDLQTopic, tel.Logger)
+	if err != nil {
+		pushClient.Close()
+		cleanup()
+		return nil, fmt.Errorf("init commands handler: %w", err)
+	}
+	commandsConsumer, err := kafka.NewConsumer(cfg.BrokerBrokers, cfg.ConsumerGroup, cfg.TripCommandsTopic, tel.Logger)
+	if err != nil {
+		pushClient.Close()
+		cleanup()
+		return nil, fmt.Errorf("init commands consumer: %w", err)
+	}
+
 	// фоновый опрос живет своим контекстом
 	workers.Start(context.WithoutCancel(ctx))
+	// consumer останавливается через Shutdown вместе с HTTP и gRPC
+	commandsConsumer.Start(context.WithoutCancel(ctx), commandsHandler.Handle)
+
 	return &Container{
 		Handler:  router,
 		GRPC:     grpcSrv,
+		Consumer: commandsConsumer,
 		Logger:   tel.Logger,
 		shutdown: tel.Shutdown,
 		pool:     pool,

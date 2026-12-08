@@ -33,6 +33,9 @@ type Config struct {
 	BrokerBrokers           []string
 	TripEventsTopic         string
 	BrokerPublishTimeout    time.Duration
+	TripCommandsTopic       string
+	TripCommandsDLQTopic    string
+	ConsumerGroup           string
 }
 
 func Load() (*Config, error) {
@@ -142,11 +145,17 @@ func Load() (*Config, error) {
 	if len(brokers) == 0 {
 		return nil, fmt.Errorf("BROKER_BROKERS is required")
 	}
+
 	eventsTopic := envString("TRIP_EVENTS_TOPIC", "trip.events.v1")
+
 	publishTimeout, err := envDuration("BROKER_PUBLISH_TIMEOUT", 3*time.Second)
 	if err != nil {
 		return nil, err
 	}
+
+	commandsTopic := envString("TRIP_COMMANDS_TOPIC", "trip.commands.v1")
+	commandsDLQTopic := envString("TRIP_COMMANDS_DLQ_TOPIC", "trip.commands.v1.dlq")
+	consumerGroup := envString("CONSUMER_GROUP", "trip-service")
 
 	cfg := &Config{
 		HTTPAddr:                httpAddr,
@@ -173,6 +182,9 @@ func Load() (*Config, error) {
 		BrokerBrokers:           brokers,
 		TripEventsTopic:         eventsTopic,
 		BrokerPublishTimeout:    publishTimeout,
+		TripCommandsTopic:       commandsTopic,
+		TripCommandsDLQTopic:    commandsDLQTopic,
+		ConsumerGroup:           consumerGroup,
 	}
 
 	if err := cfg.validate(); err != nil {

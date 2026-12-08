@@ -75,9 +75,9 @@ func run() error {
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), cfg.ShutdownTimeout)
 	defer cancel()
 
-	// HTTP и gRPC перестают принимать новые запросы и дожидаются текущих параллельно, в общем бюджете SHUTDOWN_TIMEOUT
+	// HTTP и gRPC и consumer перестают принимать новые запросы и дожидаются текущих параллельно, в общем бюджете SHUTDOWN_TIMEOUT
 	var wg sync.WaitGroup
-	wg.Add(2)
+	wg.Add(3)
 	go func() {
 		defer wg.Done()
 		if err := server.Shutdown(shutdownCtx); err != nil {
@@ -88,6 +88,13 @@ func run() error {
 		defer wg.Done()
 		if err := c.GRPC.Shutdown(shutdownCtx); err != nil {
 			c.Logger.Error("grpc shutdown", "err", err)
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		// consumer дорабатывает текущее сообщение и выходит из группы
+		if err := c.Consumer.Shutdown(shutdownCtx); err != nil {
+			c.Logger.Error("consumer shutdown", "err", err)
 		}
 	}()
 	wg.Wait()
