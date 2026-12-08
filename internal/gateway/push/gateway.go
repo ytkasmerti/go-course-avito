@@ -15,6 +15,7 @@ import (
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
 
 	pushv1 "github.com/ytkasmerti/go-course-avito/internal/generated/push/v1"
@@ -100,6 +101,16 @@ func observe(duration metric.Float64Histogram) grpc.UnaryClientInterceptor {
 		ctx, span := tracer.Start(ctx, fullMethod, trace.WithSpanKind(trace.SpanKindClient), trace.WithAttributes(attrs...))
 		defer span.End()
 
+		// контекст клиентского спана уходит в метаданные: Push Service продолжает этот трейс
+		md, ok := metadata.FromOutgoingContext(ctx)
+		if ok {
+			md = md.Copy()
+		} else {
+			md = metadata.MD{}
+		}
+
+		otel.GetTextMapPropagator().Inject(ctx, telemetry.MetadataCarrier(md))
+		ctx = metadata.NewOutgoingContext(ctx, md)
 		start := time.Now()
 		err := invoker(ctx, fullMethod, req, reply, cc, opts...)
 		code := status.Code(err)

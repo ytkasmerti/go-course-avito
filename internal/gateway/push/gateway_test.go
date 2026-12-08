@@ -3,12 +3,14 @@ package push_test
 import (
 	"context"
 	"net"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/require"
 	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/propagation"
 	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
 	"go.opentelemetry.io/otel/sdk/metric/metricdata"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
@@ -17,6 +19,7 @@ import (
 	"go.uber.org/goleak"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
 
 	"github.com/ytkasmerti/go-course-avito/internal/gateway/push"
@@ -153,4 +156,22 @@ func TestClient_Observability(t *testing.T) {
 	spans := rec.Ended()
 	require.Len(t, spans, 1)
 	require.Equal(t, trace.SpanKindClient, spans[0].SpanKind())
+}
+
+// Проверяет что клиентский спан уходит в метаданные вызова- сервер Push Service продолжает тот же трейс
+func TestClient_PropagatesTraceContext(t *testing.T) {
+	otel.SetTextMapPropagator(propagation.TraceContext{})
+	otel.SetTracerProvider(sdktrace.NewTracerProvider())
+	got := make(chan string, 1)
+	addr := startFake(t, func(ctx context.Context, _ *pushv1.SendPushRequest) (*pushv1.SendPushResponse, error) {
+		md, _ := metadata.FromIncomingContext(ctx)
+		got <- strings.Join(md.Get("traceparent"), "")
+		return &pushv1.SendPushResponse{}, nil
+	})
+	c := newClient(t, addr, time.Second)
+	ctx, parent := otel.Tracer("test").Start(context.Background(), "parent")
+	defer parent.End()
+
+	require.NoError(t, c.RequestPosition(ctx, uuid.New(), uuid.New()))
+	require.Contains(t, <-got, parent.SpanContext().TraceID().String())
 }

@@ -86,6 +86,8 @@ func run() error {
 	}()
 	go func() {
 		defer wg.Done()
+		// долгие потоки WatchTripPositions закрываем первыми, иначе GracefulStop ждал бы их до таймаута
+		c.Hub.Close()
 		if err := c.GRPC.Shutdown(shutdownCtx); err != nil {
 			c.Logger.Error("grpc shutdown", "err", err)
 		}

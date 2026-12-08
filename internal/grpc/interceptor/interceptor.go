@@ -13,6 +13,7 @@ import (
 	"go.opentelemetry.io/otel/trace"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
 
 	"github.com/ytkasmerti/go-course-avito/internal/infra/telemetry"
@@ -20,13 +21,37 @@ import (
 
 // Tracing снаружи, чтобы в логе паники был trace_id
 // Logging и Metrics пишут результат в defer и видят панику как Internal
-func Chain(log *slog.Logger) (grpc.ServerOption, error) {
+// Потоковые вызовы проходят те же interceptor, унарный оборачивает весь поток целиком
+func Chain(log *slog.Logger) ([]grpc.ServerOption, error) {
 	metrics, err := Metrics()
 	if err != nil {
 		return nil, err
 	}
-	return grpc.ChainUnaryInterceptor(Tracing(), Recover(log), Logging(log), metrics), nil
+	unary := []grpc.UnaryServerInterceptor{Tracing(), Recover(log), Logging(log), metrics}
+	stream := make([]grpc.StreamServerInterceptor, 0, len(unary))
+	for _, u := range unary {
+		stream = append(stream, streamFrom(u))
+	}
+	return []grpc.ServerOption{grpc.ChainUnaryInterceptor(unary...), grpc.ChainStreamInterceptor(stream...)}, nil
 }
+
+func streamFrom(u grpc.UnaryServerInterceptor) grpc.StreamServerInterceptor {
+	return func(srv any, ss grpc.ServerStream, info *grpc.StreamServerInfo, handler grpc.StreamHandler) error {
+		_, err := u(ss.Context(), nil, &grpc.UnaryServerInfo{FullMethod: info.FullMethod},
+			func(ctx context.Context, _ any) (any, error) {
+				return nil, handler(srv, &ctxStream{ServerStream: ss, ctx: ctx})
+			})
+		return err
+	}
+}
+
+// Отдает обработчику контекст со спаном который создал interceptor
+type ctxStream struct {
+	grpc.ServerStream
+	ctx context.Context
+}
+
+func (s *ctxStream) Context() context.Context { return s.ctx }
 
 func Recover(log *slog.Logger) grpc.UnaryServerInterceptor {
 	return func(ctx context.Context, req any, _ *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (resp any, err error) {
@@ -44,6 +69,10 @@ func Tracing() grpc.UnaryServerInterceptor {
 	tracer := otel.Tracer("trip-service/grpc")
 	return func(ctx context.Context, req any, info *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (any, error) {
 		service, method := telemetry.SplitRPCMethod(info.FullMethod)
+		// входящий контекст из метаданных. вызов продолжает трейс клиента, а не начинает новый
+		if md, ok := metadata.FromIncomingContext(ctx); ok {
+			ctx = otel.GetTextMapPropagator().Extract(ctx, telemetry.MetadataCarrier(md))
+		}
 		ctx, span := tracer.Start(ctx, info.FullMethod,
 			trace.WithSpanKind(trace.SpanKindServer),
 			trace.WithAttributes(

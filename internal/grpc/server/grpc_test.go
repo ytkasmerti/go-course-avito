@@ -31,15 +31,16 @@ type env struct {
 	conn   *grpc.ClientConn
 	get    *MockgetHandler
 	g      *server.GRPC
+	watch  *MockwatchHandler
 }
 
 // Поднимает настоящий grpc.Server с interceptor, health и reflection на bufconn, обработчики подменены моками
 func newEnv(t *testing.T) *env {
 	t.Helper()
 	ctrl := gomock.NewController(t)
-	e := &env{get: NewMockgetHandler(ctrl)}
+	e := &env{get: NewMockgetHandler(ctrl), watch: NewMockwatchHandler(ctrl)}
 	srv := server.New(NewMockcreateHandler(ctrl), e.get, NewMockfinishHandler(ctrl),
-		NewMockaddPositionHandler(ctrl), NewMocklistPositionsHandler(ctrl))
+		NewMockaddPositionHandler(ctrl), NewMocklistPositionsHandler(ctrl), e.watch)
 	g, err := server.NewGRPC(slog.New(slog.NewJSONHandler(io.Discard, nil)), srv)
 	require.NoError(t, err)
 	e.g = g
@@ -165,4 +166,46 @@ func TestGRPC_ShutdownForcedByDeadline(t *testing.T) {
 	defer cancel()
 	require.ErrorIs(t, e.g.Shutdown(ctx), context.DeadlineExceeded)
 	require.Equal(t, codes.Unavailable, status.Code(<-callErr))
+}
+
+// Проверяет server-streaming через всю цепочку, клиент получает точки, затем конец потока
+func TestGRPC_ServerStreaming(t *testing.T) {
+	e := newEnv(t)
+	e.watch.EXPECT().Handle(gomock.Any(), gomock.Any()).DoAndReturn(
+		func(_ *tripv1.WatchTripPositionsRequest, s grpc.ServerStreamingServer[tripv1.Position]) error {
+			for i := int64(1); i <= 2; i++ {
+				if err := s.Send(&tripv1.Position{Id: i}); err != nil {
+					return err
+				}
+			}
+			return nil
+		})
+	stream, err := e.client.WatchTripPositions(context.Background(), &tripv1.WatchTripPositionsRequest{TripId: uuid.NewString()})
+	require.NoError(t, err)
+	for want := int64(1); want <= 2; want++ {
+		p, err := stream.Recv()
+		require.NoError(t, err)
+		require.Equal(t, want, p.GetId())
+	}
+	_, err = stream.Recv()
+	require.ErrorIs(t, err, io.EOF)
+}
+
+// Проверяет что паника в потоковом обработчике не роняет сервер - клиент получает Internal, следующий вызов проходит
+func TestGRPC_StreamRecoversPanic(t *testing.T) {
+	e := newEnv(t)
+	e.watch.EXPECT().Handle(gomock.Any(), gomock.Any()).DoAndReturn(
+		func(*tripv1.WatchTripPositionsRequest, grpc.ServerStreamingServer[tripv1.Position]) error {
+			panic("boom")
+		})
+	e.get.EXPECT().Handle(gomock.Any(), gomock.Any()).Return(&tripv1.Trip{Id: "ok"}, nil)
+
+	stream, err := e.client.WatchTripPositions(context.Background(), &tripv1.WatchTripPositionsRequest{TripId: uuid.NewString()})
+	require.NoError(t, err)
+	_, err = stream.Recv()
+	require.Equal(t, codes.Internal, status.Code(err))
+
+	got, err := e.client.GetTrip(context.Background(), &tripv1.GetTripRequest{TripId: uuid.NewString()})
+	require.NoError(t, err)
+	require.Equal(t, "ok", got.GetId())
 }

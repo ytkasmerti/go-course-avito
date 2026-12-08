@@ -191,3 +191,13 @@ func TestLoad_ConsumerSettings(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, "other", cfg.ConsumerGroup)
 }
+
+// Проверяет размер буфера подписчика: дефолт и отказ для нуля
+func TestLoad_WatchBufferSize(t *testing.T) {
+	cfg, err := load(t, map[string]string{"TRIP_WATCH_BUFFER_SIZE": ""})
+	require.NoError(t, err)
+	require.Equal(t, 64, cfg.WatchBufferSize)
+
+	_, err = load(t, map[string]string{"TRIP_WATCH_BUFFER_SIZE": "0"})
+	require.ErrorContains(t, err, "TRIP_WATCH_BUFFER_SIZE")
+}

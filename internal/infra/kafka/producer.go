@@ -10,6 +10,7 @@ import (
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/codes"
 	"go.opentelemetry.io/otel/metric"
+	"go.opentelemetry.io/otel/propagation"
 	"go.opentelemetry.io/otel/trace"
 )
 
@@ -50,8 +51,14 @@ func (p *Producer) Publish(ctx context.Context, topic string, key, value []byte,
 		))
 	defer span.End()
 
-	rec := &kgo.Record{Topic: topic, Key: key, Value: value}
+	// контекст трассировки уходит в заголовки сообщения - потребитель продолжит этот трейс
+	carrier := propagation.MapCarrier{}
 	for k, v := range headers {
+		carrier[k] = v
+	}
+	otel.GetTextMapPropagator().Inject(ctx, carrier)
+	rec := &kgo.Record{Topic: topic, Key: key, Value: value}
+	for k, v := range carrier {
 		rec.Headers = append(rec.Headers, kgo.RecordHeader{Key: k, Value: []byte(v)})
 	}
 	start := time.Now()

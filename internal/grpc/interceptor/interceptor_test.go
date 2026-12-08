@@ -10,12 +10,14 @@ import (
 	"github.com/stretchr/testify/require"
 	"go.opentelemetry.io/otel"
 	otelcodes "go.opentelemetry.io/otel/codes"
+	"go.opentelemetry.io/otel/propagation"
 	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
 	"go.opentelemetry.io/otel/sdk/metric/metricdata"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
 
 	"github.com/ytkasmerti/go-course-avito/internal/grpc/interceptor"
@@ -128,4 +130,20 @@ func TestTracing_SpanStatus(t *testing.T) {
 	require.Equal(t, info.FullMethod, spans[0].Name())
 	require.Equal(t, otelcodes.Unset, spans[0].Status().Code)
 	require.Equal(t, otelcodes.Error, spans[1].Status().Code)
+}
+
+// Проверяет что входящий traceparent из метаданных продолжает трейс клиента, а не начинает новый
+func TestTracing_ContinuesIncomingTrace(t *testing.T) {
+	otel.SetTextMapPropagator(propagation.TraceContext{})
+	rec := tracetest.NewSpanRecorder()
+	otel.SetTracerProvider(sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(rec)))
+	md := metadata.Pairs("traceparent", "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01")
+	ctx := metadata.NewIncomingContext(context.Background(), md)
+
+	_, _ = interceptor.Tracing()(ctx, nil, info, returning(nil))
+
+	spans := rec.Ended()
+	require.Len(t, spans, 1)
+	require.Equal(t, "0af7651916cd43dd8448eb211c80319c", spans[0].SpanContext().TraceID().String())
+	require.Equal(t, "b7ad6b7169203331", spans[0].Parent().SpanID().String())
 }

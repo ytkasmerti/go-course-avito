@@ -15,6 +15,7 @@ import (
 
 	tripv1 "github.com/ytkasmerti/go-course-avito/internal/generated/trip/v1"
 	gomock "go.uber.org/mock/gomock"
+	grpc "google.golang.org/grpc"
 )
 
 // MockcreateHandler is a mock of createHandler interface.
@@ -210,4 +211,42 @@ func (m *MocklistPositionsHandler) Handle(ctx context.Context, req *tripv1.ListP
 func (mr *MocklistPositionsHandlerMockRecorder) Handle(ctx, req any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "Handle", reflect.TypeOf((*MocklistPositionsHandler)(nil).Handle), ctx, req)
+}
+
+// MockwatchHandler is a mock of watchHandler interface.
+type MockwatchHandler struct {
+	ctrl     *gomock.Controller
+	recorder *MockwatchHandlerMockRecorder
+	isgomock struct{}
+}
+
+// MockwatchHandlerMockRecorder is the mock recorder for MockwatchHandler.
+type MockwatchHandlerMockRecorder struct {
+	mock *MockwatchHandler
+}
+
+// NewMockwatchHandler creates a new mock instance.
+func NewMockwatchHandler(ctrl *gomock.Controller) *MockwatchHandler {
+	mock := &MockwatchHandler{ctrl: ctrl}
+	mock.recorder = &MockwatchHandlerMockRecorder{mock}
+	return mock
+}
+
+// EXPECT returns an object that allows the caller to indicate expected use.
+func (m *MockwatchHandler) EXPECT() *MockwatchHandlerMockRecorder {
+	return m.recorder
+}
+
+// Handle mocks base method.
+func (m *MockwatchHandler) Handle(req *tripv1.WatchTripPositionsRequest, stream grpc.ServerStreamingServer[tripv1.Position]) error {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "Handle", req, stream)
+	ret0, _ := ret[0].(error)
+	return ret0
+}
+
+// Handle indicates an expected call of Handle.
+func (mr *MockwatchHandlerMockRecorder) Handle(req, stream any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "Handle", reflect.TypeOf((*MockwatchHandler)(nil).Handle), req, stream)
 }

@@ -23,11 +23,11 @@ type GRPC struct {
 }
 
 func NewGRPC(log *slog.Logger, trip tripv1.TripServiceServer) (*GRPC, error) {
-	opt, err := interceptor.Chain(log)
+	opts, err := interceptor.Chain(log)
 	if err != nil {
 		return nil, fmt.Errorf("init grpc interceptors: %w", err)
 	}
-	srv := grpc.NewServer(opt)
+	srv := grpc.NewServer(opts...)
 	tripv1.RegisterTripServiceServer(srv, trip)
 	// пустое имя сервиса это общий статус процесса, по умолчанию SERVING
 	h := health.NewServer()

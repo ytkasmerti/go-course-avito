@@ -12,6 +12,7 @@ import (
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/codes"
 	"go.opentelemetry.io/otel/metric"
+	"go.opentelemetry.io/otel/propagation"
 	"go.opentelemetry.io/otel/trace"
 )
 
@@ -180,8 +181,11 @@ func (c *Consumer) process(ctx context.Context, rec *kgo.Record, handle HandlerF
 }
 
 func (c *Consumer) handleOnce(ctx context.Context, rec *kgo.Record, handle HandlerFunc) error {
+	msg := toMessage(rec)
+	// контекст из заголовков, обработка продолжает трейс продюсера, а не начинает новый
 	// сообщение дорабатываем даже при остановке, контекст без отмены
-	ctx, span := c.tracer.Start(context.WithoutCancel(ctx), rec.Topic+" process",
+	ctx = otel.GetTextMapPropagator().Extract(context.WithoutCancel(ctx), propagation.MapCarrier(msg.Headers))
+	ctx, span := c.tracer.Start(ctx, rec.Topic+" process",
 		trace.WithSpanKind(trace.SpanKindConsumer),
 		trace.WithAttributes(
 			attribute.String("messaging.system", "kafka"),
@@ -191,7 +195,7 @@ func (c *Consumer) handleOnce(ctx context.Context, rec *kgo.Record, handle Handl
 			attribute.String("messaging.operation.type", "process"),
 		))
 	defer span.End()
-	err := handle(ctx, toMessage(rec))
+	err := handle(ctx, msg)
 	if err != nil {
 		span.RecordError(err)
 		span.SetStatus(codes.Error, "handle failed")

@@ -16,6 +16,11 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/stretchr/testify/require"
 	"github.com/twmb/franz-go/pkg/kgo"
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/propagation"
+	sdktrace "go.opentelemetry.io/otel/sdk/trace"
+	"go.opentelemetry.io/otel/sdk/trace/tracetest"
+	"go.opentelemetry.io/otel/trace"
 
 	"github.com/ytkasmerti/go-course-avito/internal/consumer/tripcommands"
 	"github.com/ytkasmerti/go-course-avito/internal/infra/kafka"
@@ -146,4 +151,64 @@ func TestConsumer_Integration(t *testing.T) {
 		n, err := count(tripsOfDriver, driver)
 		return err == nil && n == 2
 	}, 60*time.Second, 200*time.Millisecond)
+}
+
+// Проверяет сквозную трассировку через Kafka - обработка команды продолжает трейс продюсера, а не начинает новый
+// Если сервис запущен, он отправит это тестовое сообщение в DLQ как невалидное
+func TestConsumer_ContinuesProducerTrace(t *testing.T) {
+	brokersEnv := os.Getenv("BROKER_BROKERS")
+	if brokersEnv == "" {
+		t.Skip("BROKER_BROKERS not set")
+	}
+	brokers := strings.Split(brokersEnv, ",")
+	ctx := context.Background()
+	log := slog.New(slog.NewJSONHandler(io.Discard, nil))
+	otel.SetTextMapPropagator(propagation.TraceContext{})
+	rec := tracetest.NewSpanRecorder()
+	otel.SetTracerProvider(sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(rec)))
+
+	producer, err := kafka.NewProducer(brokers, 5*time.Second)
+	require.NoError(t, err)
+	t.Cleanup(producer.Close)
+
+	key := uuid.NewString()
+	got := make(chan trace.SpanContext, 1)
+	consumer, err := kafka.NewConsumer(brokers, "it-trace-"+uuid.NewString(), commandsTopic, log)
+	require.NoError(t, err)
+	consumer.Start(ctx, func(ctx context.Context, m kafka.Message) error {
+		if string(m.Key) == key {
+			got <- trace.SpanContextFromContext(ctx)
+		}
+		return nil
+	})
+	t.Cleanup(func() { require.NoError(t, consumer.Shutdown(context.Background())) })
+
+	pubCtx, parent := otel.Tracer("test").Start(ctx, "parent")
+	require.NoError(t, producer.Publish(pubCtx, commandsTopic, []byte(key), []byte(`{}`), nil))
+	parent.End()
+
+	select {
+	case sc := <-got:
+		require.Equal(t, parent.SpanContext().TraceID(), sc.TraceID()) // тот же трейс
+	case <-time.After(60 * time.Second):
+		t.Fatal("сообщение не дошло до consumer")
+	}
+	// спан обработки это ребенок спана publish
+	require.Eventually(t, func() bool {
+		var pub sdktrace.ReadOnlySpan
+		for _, s := range rec.Ended() {
+			if s.Name() == commandsTopic+" publish" {
+				pub = s
+			}
+		}
+		if pub == nil {
+			return false
+		}
+		for _, s := range rec.Ended() {
+			if s.Name() == commandsTopic+" process" && s.Parent().SpanID() == pub.SpanContext().SpanID() {
+				return true
+			}
+		}
+		return false
+	}, 10*time.Second, 50*time.Millisecond)
 }

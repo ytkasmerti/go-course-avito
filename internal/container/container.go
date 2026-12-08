@@ -18,6 +18,7 @@ import (
 	grpcFinish "github.com/ytkasmerti/go-course-avito/internal/grpc/trip/finish"
 	grpcGet "github.com/ytkasmerti/go-course-avito/internal/grpc/trip/get"
 	grpcListPositions "github.com/ytkasmerti/go-course-avito/internal/grpc/trip/listpositions"
+	grpcWatch "github.com/ytkasmerti/go-course-avito/internal/grpc/trip/watch"
 	"github.com/ytkasmerti/go-course-avito/internal/http/domainerror"
 	"github.com/ytkasmerti/go-course-avito/internal/http/middleware"
 	positionHandler "github.com/ytkasmerti/go-course-avito/internal/http/position"
@@ -25,6 +26,7 @@ import (
 	createHandler "github.com/ytkasmerti/go-course-avito/internal/http/trip/create"
 	finishHandler "github.com/ytkasmerti/go-course-avito/internal/http/trip/finish"
 	getHandler "github.com/ytkasmerti/go-course-avito/internal/http/trip/get"
+	"github.com/ytkasmerti/go-course-avito/internal/hub/tripwatch"
 	"github.com/ytkasmerti/go-course-avito/internal/infra/kafka"
 	"github.com/ytkasmerti/go-course-avito/internal/infra/postgres"
 	"github.com/ytkasmerti/go-course-avito/internal/infra/postgres/transaction"
@@ -42,6 +44,7 @@ type Container struct {
 	Handler  http.Handler
 	GRPC     *grpcserver.GRPC
 	Consumer *kafka.Consumer
+	Hub      *tripwatch.Hub
 	Logger   *slog.Logger
 	shutdown func(context.Context) error
 	pool     interface{ Close() }
@@ -91,9 +94,11 @@ func New(ctx context.Context, cfg config.Config) (*Container, error) {
 		return nil, fmt.Errorf("init trip events producer: %w", err)
 	}
 
+	hub := tripwatch.New(cfg.WatchBufferSize)
+
 	createUsecase := createUC.New(repo, txManager, bizMetrics, tel.Logger)
 	getUsecase := getUC.New(repo)
-	finishUsecase := finishUC.New(repo, txManager, bizMetrics, events, tel.Logger)
+	finishUsecase := finishUC.New(repo, txManager, bizMetrics, events, hub, tel.Logger)
 
 	createH := createHandler.New(createUsecase, tel.Logger)
 	getH := getHandler.New(getUsecase, tel.Logger)
@@ -125,7 +130,7 @@ func New(ctx context.Context, cfg config.Config) (*Container, error) {
 		cleanup()
 		return nil, fmt.Errorf("init positions worker: %w", err)
 	}
-	savePositionUsecase := positionUC.NewSave(repo, repo, txManager, workers, bizMetrics)
+	savePositionUsecase := positionUC.NewSave(repo, repo, txManager, workers, hub, bizMetrics)
 	listPositionUsecase := positionUC.NewList(repo, repo)
 	savePositionH := positionHandler.NewSave(savePositionUsecase, tel.Logger)
 	listPositionH := positionHandler.NewList(listPositionUsecase, tel.Logger)
@@ -144,6 +149,7 @@ func New(ctx context.Context, cfg config.Config) (*Container, error) {
 		grpcFinish.New(finishUsecase, tel.Logger),
 		grpcAddPosition.New(savePositionUsecase, tel.Logger),
 		grpcListPositions.New(listPositionUsecase, tel.Logger),
+		grpcWatch.New(getUsecase, hub, tel.Logger),
 	))
 	if err != nil {
 		pushClient.Close()
@@ -179,6 +185,7 @@ func New(ctx context.Context, cfg config.Config) (*Container, error) {
 		workers:  workers,
 		push:     pushClient,
 		producer: kafkaProducer,
+		Hub:      hub,
 	}, nil
 }
 

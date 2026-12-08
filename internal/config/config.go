@@ -36,6 +36,7 @@ type Config struct {
 	TripCommandsTopic       string
 	TripCommandsDLQTopic    string
 	ConsumerGroup           string
+	WatchBufferSize         int
 }
 
 func Load() (*Config, error) {
@@ -157,6 +158,11 @@ func Load() (*Config, error) {
 	commandsDLQTopic := envString("TRIP_COMMANDS_DLQ_TOPIC", "trip.commands.v1.dlq")
 	consumerGroup := envString("CONSUMER_GROUP", "trip-service")
 
+	watchBuffer, err := envInt("TRIP_WATCH_BUFFER_SIZE", 64)
+	if err != nil {
+		return nil, err
+	}
+
 	cfg := &Config{
 		HTTPAddr:                httpAddr,
 		DatabaseURL:             dbURL,
@@ -185,6 +191,7 @@ func Load() (*Config, error) {
 		TripCommandsTopic:       commandsTopic,
 		TripCommandsDLQTopic:    commandsDLQTopic,
 		ConsumerGroup:           consumerGroup,
+		WatchBufferSize:         watchBuffer,
 	}
 
 	if err := cfg.validate(); err != nil {
@@ -247,6 +254,10 @@ func (c *Config) validate() error {
 	// franz-go не принимает таймаут доставки меньше секунды
 	if c.BrokerPublishTimeout < time.Second {
 		return fmt.Errorf("BROKER_PUBLISH_TIMEOUT must be >= 1s, got %s", c.BrokerPublishTimeout)
+	}
+
+	if c.WatchBufferSize <= 0 {
+		return fmt.Errorf("TRIP_WATCH_BUFFER_SIZE must be > 0, got %d", c.WatchBufferSize)
 	}
 
 	return nil

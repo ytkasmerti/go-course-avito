@@ -18,11 +18,12 @@ import (
 )
 
 type fixture struct {
-	uc      *uc.Usecase
-	repo    *MocktripRepository
-	metrics *MockbusinessMetrics
-	events  *MockeventPublisher
-	logs    *bytes.Buffer
+	uc       *uc.Usecase
+	repo     *MocktripRepository
+	metrics  *MockbusinessMetrics
+	events   *MockeventPublisher
+	watchers *MockwatcherCloser
+	logs     *bytes.Buffer
 }
 
 func newFixture(t *testing.T) *fixture {
@@ -34,12 +35,13 @@ func newFixture(t *testing.T) *fixture {
 		AnyTimes()
 
 	f := &fixture{
-		repo:    NewMocktripRepository(ctrl),
-		metrics: NewMockbusinessMetrics(ctrl),
-		events:  NewMockeventPublisher(ctrl),
-		logs:    &bytes.Buffer{},
+		repo:     NewMocktripRepository(ctrl),
+		metrics:  NewMockbusinessMetrics(ctrl),
+		events:   NewMockeventPublisher(ctrl),
+		watchers: NewMockwatcherCloser(ctrl),
+		logs:     &bytes.Buffer{},
 	}
-	f.uc = uc.New(f.repo, tx, f.metrics, f.events, slog.New(slog.NewJSONHandler(f.logs, nil)))
+	f.uc = uc.New(f.repo, tx, f.metrics, f.events, f.watchers, slog.New(slog.NewJSONHandler(f.logs, nil)))
 	return f
 }
 
@@ -58,6 +60,7 @@ func TestUsecase_Finish_Success(t *testing.T) {
 	f.repo.EXPECT().SaveFinished(gomock.Any(), id, gomock.Any()).Return(finished, nil)
 	f.metrics.EXPECT().IncCompleted(gomock.Any())
 	f.events.EXPECT().PublishTripCompleted(gomock.Any(), finished).Return(nil)
+	f.watchers.EXPECT().CloseTrip(finished.ID)
 
 	got, err := f.uc.Do(context.Background(), id)
 	require.NoError(t, err)
@@ -126,6 +129,7 @@ func TestUsecase_Finish_PublishErrorDoesNotFailRequest(t *testing.T) {
 	f.repo.EXPECT().SaveFinished(gomock.Any(), id, gomock.Any()).Return(finished, nil)
 	f.metrics.EXPECT().IncCompleted(gomock.Any())
 	f.events.EXPECT().PublishTripCompleted(gomock.Any(), finished).Return(errors.New("broker down"))
+	f.watchers.EXPECT().CloseTrip(id)
 
 	got, err := f.uc.Do(context.Background(), id)
 	require.NoError(t, err)
@@ -149,6 +153,7 @@ func TestUsecase_Finish_PublishSurvivesRequestCancel(t *testing.T) {
 	f.metrics.EXPECT().IncCompleted(gomock.Any())
 	f.events.EXPECT().PublishTripCompleted(gomock.Any(), finished).DoAndReturn(
 		func(ctx context.Context, _ *model.Trip) error { return ctx.Err() })
+	f.watchers.EXPECT().CloseTrip(id)
 
 	_, err := f.uc.Do(ctx, id)
 	require.NoError(t, err)

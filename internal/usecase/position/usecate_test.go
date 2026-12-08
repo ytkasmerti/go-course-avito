@@ -16,12 +16,13 @@ import (
 )
 
 type saveFixture struct {
-	uc      *uc.SaveUsecase
-	repo    *MockpositionSaver
-	trips   *MocktripRepository
-	cancel  *MockqueueCanceler
-	metrics *MockpositionMetrics
-	in      uc.SaveInput
+	uc       *uc.SaveUsecase
+	repo     *MockpositionSaver
+	trips    *MocktripRepository
+	cancel   *MockqueueCanceler
+	watchers *MockpositionPublisher
+	metrics  *MockpositionMetrics
+	in       uc.SaveInput
 }
 
 func newSaveFixture(t *testing.T) *saveFixture {
@@ -38,8 +39,9 @@ func newSaveFixture(t *testing.T) *saveFixture {
 			TripID: uuid.New(), Latitude: 59.9, Longitude: 30.3,
 			RecordedAt: time.Now().UTC().Add(-time.Minute),
 		},
+		watchers: NewMockpositionPublisher(ctrl),
 	}
-	f.uc = uc.NewSave(f.repo, f.trips, tx, f.cancel, f.metrics)
+	f.uc = uc.NewSave(f.repo, f.trips, tx, f.cancel, f.watchers, f.metrics)
 	return f
 }
 
@@ -54,6 +56,7 @@ func TestSave_Success(t *testing.T) {
 	f.trips.EXPECT().GetByID(gomock.Any(), f.in.TripID).Return(activeTrip(f.in.TripID), nil)
 	f.repo.EXPECT().SavePosition(gomock.Any(), gomock.Any()).Return(saved, nil)
 	f.cancel.EXPECT().Cancel(f.in.TripID)
+	f.watchers.EXPECT().Publish(f.in.TripID, *saved)
 	f.metrics.EXPECT().IncPositionSaved(gomock.Any())
 	got, err := f.uc.Do(context.Background(), f.in)
 	require.NoError(t, err)
