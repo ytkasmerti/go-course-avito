@@ -150,8 +150,8 @@ gremlins unleash ./internal/usecase/
 | POSITION_WORKERS | 4 | число воркеров |
 | POSITION_QUEUE_SIZE | 100 | ёмкость очереди |
 | POSITION_SCAN_BATCH_SIZE | 100 | размер порции выборки |
-| PUSH_HTTP_URL | - (обязательна) | адрес Push Service из .env |
-| PUSH_REQUEST_TIMEOUT | 1s | таймаут задачи и HTTP-клиента пушей |
+| PUSH_HTTP_URL | - обязательна в лабе 3, в лабе 4 заменена на PUSH_GRPC_ADDR | адрес Push Service из .env |
+| PUSH_REQUEST_TIMEOUT | 1s | таймаут вызова Push Service (в лабе 3 HTTP-клиент, с лабы 4 gRPC) |
 
 При исчерпании очереди новая поездка сравнивается с самой свежей в очереди: если она молчит дольше - занимает ее место, вытесненная учитывается как tripgo.position_requests{result="dropped"} с логом Warn (в tripgo.stale_checks каждая постановка дает ровно один исход); если свежее всех - дропается сама. Сканер не блокируется и останавливает чтение порций на первом dropped, поездка попадёт в выборку на следующем тике.
 
