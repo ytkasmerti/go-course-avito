@@ -10,17 +10,19 @@ import (
 )
 
 const (
-	envMaxConns  = "DATABASE_MAX_CONNS"
-	envMinConns  = "DATABASE_MIN_CONNS"
-	envWorkers   = "POSITION_WORKERS"
-	envQueueSize = "POSITION_QUEUE_SIZE"
-	envBatchSize = "POSITION_SCAN_BATCH_SIZE"
+	envMaxConns       = "DATABASE_MAX_CONNS"
+	envMinConns       = "DATABASE_MIN_CONNS"
+	envWorkers        = "POSITION_WORKERS"
+	envQueueSize      = "POSITION_QUEUE_SIZE"
+	envBatchSize      = "POSITION_SCAN_BATCH_SIZE"
+	envBrokers        = "BROKER_BROKERS"
+	envPublishTimeout = "BROKER_PUBLISH_TIMEOUT"
 )
 
 var durationVars = []string{
 	"SHUTDOWN_TIMEOUT", "DATABASE_MAX_CONN_LIFETIME", "DATABASE_CONNECT_TIMEOUT", "DATABASE_QUERY_TIMEOUT",
 	"HTTP_READ_TIMEOUT", "HTTP_READ_HEADER_TIMEOUT", "HTTP_WRITE_TIMEOUT", "HTTP_IDLE_TIMEOUT",
-	"POSITION_CHECK_INTERVAL", "POSITION_STALE_AFTER", "PUSH_REQUEST_TIMEOUT",
+	"POSITION_CHECK_INTERVAL", "POSITION_STALE_AFTER", "PUSH_REQUEST_TIMEOUT", envPublishTimeout,
 }
 
 func validEnv() map[string]string {
@@ -38,7 +40,8 @@ func validEnv() map[string]string {
 		"DATABASE_MAX_CONN_LIFETIME": "30m",
 		"DATABASE_CONNECT_TIMEOUT":   "5s",
 		"DATABASE_QUERY_TIMEOUT":     "3s",
-		"PUSH_HTTP_URL":              "http://localhost:8090",
+		"PUSH_GRPC_ADDR":             "localhost:9095",
+		"BROKER_BROKERS":             envBrokers,
 	}
 }
 
@@ -107,7 +110,7 @@ func TestLoad_InvalidPoolSizes(t *testing.T) {
 	}
 }
 
-// Проверяет дефолты работы 3 и обязательность PUSH_HTTP_URL
+// Проверяет дефолты работы 3 и обязательность PUSH_GRPC_ADDR
 func TestLoad_PositionDefaults(t *testing.T) {
 	cfg, err := load(t, map[string]string{
 		"POSITION_CHECK_INTERVAL": "", "POSITION_STALE_AFTER": "", "PUSH_REQUEST_TIMEOUT": "",
@@ -121,8 +124,8 @@ func TestLoad_PositionDefaults(t *testing.T) {
 	require.Equal(t, 100, cfg.PositionQueueSize)
 	require.Equal(t, 100, cfg.PositionScanBatchSize)
 
-	_, err = load(t, map[string]string{"PUSH_HTTP_URL": ""})
-	require.ErrorContains(t, err, "PUSH_HTTP_URL")
+	_, err = load(t, map[string]string{"PUSH_GRPC_ADDR": ""})
+	require.ErrorContains(t, err, "PUSH_GRPC_ADDR")
 }
 
 // Проверяет ошибки размеров пула воркеров и очереди
@@ -142,4 +145,59 @@ func TestLoad_InvalidPositionSizes(t *testing.T) {
 			require.ErrorContains(t, err, tt.variable)
 		})
 	}
+}
+
+// Проверяет дефолт GRPC_ADDR и его переопределение
+func TestLoad_GRPCAddr(t *testing.T) {
+	cfg, err := load(t, map[string]string{"GRPC_ADDR": ""})
+	require.NoError(t, err)
+	require.Equal(t, ":9091", cfg.GRPCAddr)
+	cfg, err = load(t, map[string]string{"GRPC_ADDR": ":9999"})
+	require.NoError(t, err)
+	require.Equal(t, ":9999", cfg.GRPCAddr)
+}
+
+// Проверяет настройки брокера, BROKER_BROKERS обязателен и разбирается списком, остальное имеет дефолты
+func TestLoad_Broker(t *testing.T) {
+	cfg, err := load(t, map[string]string{
+		envBrokers: "a:1, b:2", "TRIP_EVENTS_TOPIC": "", envPublishTimeout: "",
+	})
+	require.NoError(t, err)
+	require.Equal(t, []string{"a:1", "b:2"}, cfg.BrokerBrokers)
+	require.Equal(t, "trip.events.v1", cfg.TripEventsTopic)
+	require.Equal(t, 3*time.Second, cfg.BrokerPublishTimeout)
+
+	_, err = load(t, map[string]string{envBrokers: ""})
+	require.ErrorContains(t, err, envBrokers)
+}
+
+// Проверяет нижнюю границу таймаута публикации, franz-go не принимает меньше секунды
+func TestLoad_PublishTimeoutAtLeastSecond(t *testing.T) {
+	_, err := load(t, map[string]string{envPublishTimeout: "500ms"})
+	require.ErrorContains(t, err, envPublishTimeout)
+}
+
+// Проверяет дефолты consumer и переопределение через окружение
+func TestLoad_ConsumerSettings(t *testing.T) {
+	cfg, err := load(t, map[string]string{
+		"TRIP_COMMANDS_TOPIC": "", "TRIP_COMMANDS_DLQ_TOPIC": "", "CONSUMER_GROUP": "",
+	})
+	require.NoError(t, err)
+	require.Equal(t, "trip.commands.v1", cfg.TripCommandsTopic)
+	require.Equal(t, "trip.commands.v1.dlq", cfg.TripCommandsDLQTopic)
+	require.Equal(t, "trip-service", cfg.ConsumerGroup)
+
+	cfg, err = load(t, map[string]string{"CONSUMER_GROUP": "other"})
+	require.NoError(t, err)
+	require.Equal(t, "other", cfg.ConsumerGroup)
+}
+
+// Проверяет размер буфера подписчика: дефолт и отказ для нуля
+func TestLoad_WatchBufferSize(t *testing.T) {
+	cfg, err := load(t, map[string]string{"TRIP_WATCH_BUFFER_SIZE": ""})
+	require.NoError(t, err)
+	require.Equal(t, 64, cfg.WatchBufferSize)
+
+	_, err = load(t, map[string]string{"TRIP_WATCH_BUFFER_SIZE": "0"})
+	require.ErrorContains(t, err, "TRIP_WATCH_BUFFER_SIZE")
 }

@@ -22,6 +22,7 @@ const (
 	tableHistory     = "trip_status_history"
 	tableIdempotency = "idempotency_keys"
 	tablePositions   = "trip_positions"
+	tableProcessed   = "processed_commands"
 	colStatus        = "status"
 )
 
@@ -363,4 +364,43 @@ func (r *Repo) ListPositions(ctx context.Context, tripID uuid.UUID) ([]model.Pos
 		return nil, fmt.Errorf("positions rows: %w", err)
 	}
 	return res, nil
+}
+
+// Читает inbox, был ли command_id уже обработан
+func (r *Repo) IsCommandProcessed(ctx context.Context, commandID uuid.UUID) (bool, error) {
+	q := sq.Select("1").From(tableProcessed).
+		Where(sq.Eq{"command_id": commandID}).
+		Limit(1).
+		PlaceholderFormat(sq.Dollar)
+	sql, args, err := q.ToSql()
+	if err != nil {
+		return false, fmt.Errorf("build select processed command: %w", err)
+	}
+	var one int
+	if err := r.queryRowScan(ctx, sql, args, &one); err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return false, nil
+		}
+		return false, fmt.Errorf("select processed command: %w", err)
+	}
+	return true, nil
+}
+
+// Записывает command_id в inbox, false значит, что команда уже была записана параллельной обработкой
+// Вызывается в одной транзакции с созданием поездки
+func (r *Repo) MarkCommandProcessed(ctx context.Context, commandID, tripID uuid.UUID) (bool, error) {
+	q := sq.Insert(tableProcessed).
+		Columns("command_id", "trip_id").
+		Values(commandID, tripID).
+		Suffix("ON CONFLICT (command_id) DO NOTHING").
+		PlaceholderFormat(sq.Dollar)
+	sql, args, err := q.ToSql()
+	if err != nil {
+		return false, fmt.Errorf("build insert processed command: %w", err)
+	}
+	tag, err := r.exec(ctx, sql, args...)
+	if err != nil {
+		return false, fmt.Errorf("insert processed command: %w", err)
+	}
+	return tag.RowsAffected() == 1, nil
 }

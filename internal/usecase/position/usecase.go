@@ -30,6 +30,9 @@ type (
 	positionMetrics interface {
 		IncPositionSaved(ctx context.Context)
 	}
+	positionPublisher interface {
+		Publish(tripID uuid.UUID, p model.Position)
+	}
 )
 
 type SaveInput struct {
@@ -40,15 +43,16 @@ type SaveInput struct {
 }
 
 type SaveUsecase struct {
-	repo    positionSaver
-	trips   tripRepository
-	tx      txManager
-	cancel  queueCanceler
-	metrics positionMetrics
+	repo     positionSaver
+	trips    tripRepository
+	tx       txManager
+	cancel   queueCanceler
+	watchers positionPublisher
+	metrics  positionMetrics
 }
 
-func NewSave(repo positionSaver, trips tripRepository, tx txManager, cancel queueCanceler, metrics positionMetrics) *SaveUsecase {
-	return &SaveUsecase{repo: repo, trips: trips, tx: tx, cancel: cancel, metrics: metrics}
+func NewSave(repo positionSaver, trips tripRepository, tx txManager, cancel queueCanceler, watchers positionPublisher, metrics positionMetrics) *SaveUsecase {
+	return &SaveUsecase{repo: repo, trips: trips, tx: tx, cancel: cancel, watchers: watchers, metrics: metrics}
 }
 
 func (u *SaveUsecase) Do(ctx context.Context, in SaveInput) (*model.Position, error) {
@@ -77,6 +81,8 @@ func (u *SaveUsecase) Do(ctx context.Context, in SaveInput) (*model.Position, er
 	// координата пришла — запрошенный пуш больше не нужен
 	u.cancel.Cancel(in.TripID)
 	u.metrics.IncPositionSaved(ctx)
+	// подписчики WatchTripPositions получают точку после коммита, Publish не блокируется
+	u.watchers.Publish(in.TripID, *saved)
 	return saved, nil
 }
 

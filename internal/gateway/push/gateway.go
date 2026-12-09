@@ -1,82 +1,125 @@
 package push
 
 import (
-	"bytes"
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
-	"net/http"
 	"time"
 
 	"github.com/google/uuid"
-	"go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp"
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/attribute"
+	otelcodes "go.opentelemetry.io/otel/codes"
+	"go.opentelemetry.io/otel/metric"
+	"go.opentelemetry.io/otel/trace"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/metadata"
+	"google.golang.org/grpc/status"
+
+	pushv1 "github.com/ytkasmerti/go-course-avito/internal/generated/push/v1"
+	"github.com/ytkasmerti/go-course-avito/internal/infra/telemetry"
 )
 
-// Различаем отказ по контракту и временную недоступность, транспорт отдельно
+// Различаем отказ по контракту и временную недоступность
 var (
 	ErrRejected    = errors.New("push rejected")
 	ErrUnavailable = errors.New("push unavailable")
 )
 
 type Client struct {
-	url  string
-	http *http.Client
+	conn    *grpc.ClientConn
+	push    pushv1.PushServiceClient
+	timeout time.Duration
 }
 
-func New(url string, timeout time.Duration) *Client {
-	return &Client{
-		url: url,
-		http: &http.Client{
-			Timeout:   timeout,
-			Transport: otelhttp.NewTransport(http.DefaultTransport),
-		},
+// Соединение создается один раз и переиспользуется всеми вызовами
+// NewClient не соединяется сразу, сервис стартует и при недоступном Push Service, соединение поднимется на первом вызове
+func New(addr string, timeout time.Duration) (*Client, error) {
+	duration, err := otel.Meter("trip-service/push").Float64Histogram("rpc.client.duration",
+		metric.WithUnit("s"), metric.WithDescription("gRPC client call duration"))
+	if err != nil {
+		return nil, fmt.Errorf("init rpc client metrics: %w", err)
 	}
-}
-
-type pushRequest struct {
-	RequestID   string            `json:"request_id"`
-	RecipientID string            `json:"recipient_id"`
-	Kind        string            `json:"kind"`
-	Data        map[string]string `json:"data,omitempty"`
+	conn, err := grpc.NewClient(addr,
+		grpc.WithTransportCredentials(insecure.NewCredentials()),
+		grpc.WithChainUnaryInterceptor(observe(duration)),
+	)
+	if err != nil {
+		return nil, fmt.Errorf("create push grpc client: %w", err)
+	}
+	return &Client{conn: conn, push: pushv1.NewPushServiceClient(conn), timeout: timeout}, nil
 }
 
 // Просит устройство водителя прислать координату, одна попытка
 func (c *Client) RequestPosition(ctx context.Context, tripID, driverID uuid.UUID) error {
-	body, err := json.Marshal(pushRequest{
-		RequestID:   uuid.NewString(),
-		RecipientID: driverID.String(),
-		Kind:        "REQUEST_POSITION",
+	ctx, cancel := context.WithTimeout(ctx, c.timeout)
+	defer cancel()
+	_, err := c.push.SendPush(ctx, &pushv1.SendPushRequest{
+		RequestId:   uuid.NewString(),
+		RecipientId: driverID.String(),
+		Kind:        pushv1.PushKind_PUSH_KIND_REQUEST_POSITION,
 		Data:        map[string]string{"trip_id": tripID.String()},
 	})
 	if err != nil {
-		return fmt.Errorf("marshal push request: %w", err)
+		return mapError(err)
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.url+"/api/v1/push", bytes.NewReader(body))
-	if err != nil {
-		return fmt.Errorf("build push request: %w", err)
-	}
-	req.Header.Set("Content-Type", "application/json")
-	resp, err := c.http.Do(req)
-	if err != nil {
+	return nil
+}
+
+// закрывает соединение при остановке сервиса
+func (c *Client) Close() { _ = c.conn.Close() }
+
+// UNAVAILABLE, DEADLINE_EXCEEDED и RESOURCE_EXHAUSTED это временная недоступность
+// Код остается в тексте ошибки, по нему различаем причины в логах
+func mapError(err error) error {
+	st, ok := status.FromError(err)
+	if !ok {
 		return fmt.Errorf("push transport: %w", err)
 	}
-	defer func() {
-		_, _ = io.Copy(io.Discard, resp.Body)
-		_ = resp.Body.Close()
-	}()
-	switch {
-	case resp.StatusCode == http.StatusAccepted:
-		return nil
-	case resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= http.StatusInternalServerError:
-		return fmt.Errorf("%w: status %d", ErrUnavailable, resp.StatusCode)
-	case resp.StatusCode >= http.StatusBadRequest:
-		return fmt.Errorf("%w: status %d", ErrRejected, resp.StatusCode)
+	switch st.Code() {
+	case codes.Unavailable, codes.DeadlineExceeded, codes.ResourceExhausted:
+		return fmt.Errorf("%w: %s: %s", ErrUnavailable, st.Code(), st.Message())
+	case codes.InvalidArgument:
+		return fmt.Errorf("%w: %s: %s", ErrRejected, st.Code(), st.Message())
 	default:
-		return fmt.Errorf("push: unexpected status %d", resp.StatusCode)
+		return fmt.Errorf("push: %s: %s", st.Code(), st.Message())
 	}
 }
 
-// закрывает живые соединения при остановке сервиса
-func (c *Client) Close() { c.http.CloseIdleConnections() }
+// Клиентский interceptor - спан вызова Push Service и метрика rpc.client.duration с кодом ответа
+func observe(duration metric.Float64Histogram) grpc.UnaryClientInterceptor {
+	tracer := otel.Tracer("trip-service/push")
+	return func(ctx context.Context, fullMethod string, req, reply any, cc *grpc.ClientConn, invoker grpc.UnaryInvoker, opts ...grpc.CallOption) error {
+		service, method := telemetry.SplitRPCMethod(fullMethod)
+		attrs := []attribute.KeyValue{
+			attribute.String("rpc.system", "grpc"),
+			attribute.String("rpc.service", service),
+			attribute.String("rpc.method", method),
+		}
+		ctx, span := tracer.Start(ctx, fullMethod, trace.WithSpanKind(trace.SpanKindClient), trace.WithAttributes(attrs...))
+		defer span.End()
+
+		// контекст клиентского спана уходит в метаданные: Push Service продолжает этот трейс
+		md, ok := metadata.FromOutgoingContext(ctx)
+		if ok {
+			md = md.Copy()
+		} else {
+			md = metadata.MD{}
+		}
+
+		otel.GetTextMapPropagator().Inject(ctx, telemetry.MetadataCarrier(md))
+		ctx = metadata.NewOutgoingContext(ctx, md)
+		start := time.Now()
+		err := invoker(ctx, fullMethod, req, reply, cc, opts...)
+		code := status.Code(err)
+		codeAttr := attribute.Int("rpc.grpc.status_code", int(code))
+		duration.Record(ctx, time.Since(start).Seconds(), metric.WithAttributes(append(attrs[1:], codeAttr)...))
+		span.SetAttributes(codeAttr)
+		if err != nil {
+			span.SetStatus(otelcodes.Error, code.String())
+		}
+		return err
+	}
+}

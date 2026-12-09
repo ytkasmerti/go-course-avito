@@ -23,8 +23,8 @@ tripgoctl environment start
 set -a; source .env; set +a
 make migrate
 docker build -f deploy/Dockerfile -t trip-service:local .
-docker run --rm -p 8080:8080 \
-  -e HTTP_ADDR=:8080 \
+docker run --rm -p 8080:8080 -p 9091:9091 \
+  -e HTTP_ADDR=:8080 -e GRPC_ADDR=:9091 \
   -e DATABASE_URL="$(echo "$DATABASE_URL" | sed 's/localhost/host.docker.internal/')" \
   -e LOG_LEVEL=info -e SHUTDOWN_TIMEOUT=10s \
   -e HTTP_READ_TIMEOUT=5s -e HTTP_READ_HEADER_TIMEOUT=2s \
@@ -34,10 +34,14 @@ docker run --rm -p 8080:8080 \
   -e DATABASE_CONNECT_TIMEOUT=5s -e DATABASE_QUERY_TIMEOUT=3s \
   -e POSITION_CHECK_INTERVAL=30s -e POSITION_STALE_AFTER=60s \
   -e POSITION_WORKERS=4 -e POSITION_QUEUE_SIZE=100 \
-  -e PUSH_REQUEST_TIMEOUT=1s \
-  -e PUSH_HTTP_URL="$(echo "$PUSH_HTTP_URL" | sed 's/localhost/host.docker.internal/')" \
-  -e OTEL_EXPORTER_OTLP_ENDPOINT="$(echo "$OTEL_EXPORTER_OTLP_ENDPOINT" | sed 's/localhost/host.docker.internal/')" \
   -e POSITION_SCAN_BATCH_SIZE=100 \
+  -e PUSH_REQUEST_TIMEOUT=1s \
+  -e PUSH_GRPC_ADDR="$(echo "$PUSH_GRPC_ADDR" | sed 's/localhost/host.docker.internal/')" \
+  -e BROKER_BROKERS="$(echo "$BROKER_BROKERS" | sed 's/localhost/host.docker.internal/')" \
+  -e TRIP_EVENTS_TOPIC=trip.events.v1 -e TRIP_COMMANDS_TOPIC=trip.commands.v1 \
+  -e TRIP_COMMANDS_DLQ_TOPIC=trip.commands.v1.dlq -e CONSUMER_GROUP=trip-service \
+  -e BROKER_PUBLISH_TIMEOUT=3s -e TRIP_WATCH_BUFFER_SIZE=64 \
+  -e OTEL_EXPORTER_OTLP_ENDPOINT="$(echo "$OTEL_EXPORTER_OTLP_ENDPOINT" | sed 's/localhost/host.docker.internal/')" \
   trip-service:local
 ```
 Остановка сервиса: `Ctrl+C`
@@ -146,8 +150,8 @@ gremlins unleash ./internal/usecase/
 | POSITION_WORKERS | 4 | число воркеров |
 | POSITION_QUEUE_SIZE | 100 | ёмкость очереди |
 | POSITION_SCAN_BATCH_SIZE | 100 | размер порции выборки |
-| PUSH_HTTP_URL | - (обязательна) | адрес Push Service из .env |
-| PUSH_REQUEST_TIMEOUT | 1s | таймаут задачи и HTTP-клиента пушей |
+| PUSH_HTTP_URL | - обязательна в лабе 3, в лабе 4 заменена на PUSH_GRPC_ADDR | адрес Push Service из .env |
+| PUSH_REQUEST_TIMEOUT | 1s | таймаут вызова Push Service (в лабе 3 HTTP-клиент, с лабы 4 gRPC) |
 
 При исчерпании очереди новая поездка сравнивается с самой свежей в очереди: если она молчит дольше - занимает ее место, вытесненная учитывается как tripgo.position_requests{result="dropped"} с логом Warn (в tripgo.stale_checks каждая постановка дает ровно один исход); если свежее всех - дропается сама. Сканер не блокируется и останавливает чтение порций на первом dropped, поездка попадёт в выборку на следующем тике.
 
@@ -183,3 +187,57 @@ gremlins unleash ./internal/usecase/
 - Воркеры выходят по отмене родительского контекста и на пустой очереди: проверка отмены идет под тем же мьютексом, что и ожидание на sync.Cond, Broadcast вызывается под мьютексом. Тест проверяет выход без Shutdown через goleak
 - Вытеснение учитывается только в tripgo.position_requests{result="dropped"}; tripgo.stale_checks фиксирует один исход каждой постановки
 - EXPLAIN-тесты готовят контролируемый объем и распределение (20000 завершенных, 4900 свежих активных, 100 устаревших), вызывают ANALYZE и проверяют план на дефолтных настройках PostgreSQL, без enable_seqscan=off; отдельный подтест — запрос с продолжением по курсору
+
+# Лабораторная работа 4
+## gRPC
+Контракт contracts/proto/trip/v1/trip_service.proto, генерация `make generate`. Методы TripService: CreateTrip, GetTrip, FinishTrip, AddPosition, ListPositions (и WatchTripPositions, задание со звездочкой). Сервер слушает GRPC_ADDR рядом с HTTP, оба транспорта работают над одними usecase. Health и reflection включены.
+
+Маппинг доменных ошибок в одном месте, internal/grpc/grpcerror:
+| Доменная ошибка | gRPC | HTTP |
+| --- | --- | --- |
+| валидация | INVALID_ARGUMENT | 400 |
+| ErrTripNotFound | NOT_FOUND | 404 |
+| ErrTripCompleted | FAILED_PRECONDITION | 409 |
+| ErrDriverBusy | ALREADY_EXISTS | 409 |
+| прочее | INTERNAL | 500 |
+
+## Push-гейтвей
+Переведен на gRPC (PUSH_GRPC_ADDR), интерфейс и usecase не менялись. HTTP-реализацию удалила: два клиента к одному сервису это лишний код, PUSH_HTTP_URL сервис больше не читает.
+
+## Топики, ключи и заголовки
+| | trip.events.v1 | trip.commands.v1 | trip.commands.v1.dlq |
+| --- | --- | --- | --- |
+| Пишет | наш сервис | вручную через Console | наш сервис |
+| Читает | внешние потребители | наш сервис, группа trip-service | разбор вручную |
+| Ключ | trip_id | driver_id | как в исходном сообщении |
+| Заголовки | event_type (trip.completed), event_id, content-type | content-type | исходные плюс dlq.reason, dlq.error, dlq.original_topic, dlq.original_partition, dlq.original_offset, dlq.occurred_at |
+
+Ключ команды driver_id: команды одного водителя идут по порядку в одну партицию. Это важно, потому что у водителя может быть только одна активная поездка: при случайном ключе две команды одного водителя обработаются параллельно в разных партициях, и исход будет зависеть от гонки. Один ключ на всех сделал бы обработку последовательной, масштабироваться было бы нечем. События по trip_id попадают в одну партицию в порядке публикации.
+
+## Где может потеряться событие
+Событие публикуется после коммита завершения поездки и без повторов. Оно теряется, если процесс упал между коммитом и публикацией (следа нет) или если брокер недоступен дольше BROKER_PUBLISH_TIMEOUT (ошибка в логе и в tripgo.events.published{result="error"}). Поездка при этом остается завершенной, клиент получает 200.
+
+## Обработка ошибок consumer'а
+Гарантия at-least-once: оффсет коммитится вручную после обработки, поэтому при падении между обработкой и коммитом сообщение придет повторно. Идемпотентность: в одной транзакции проверяется command_id в таблице processed_commands, создается поездка и записывается command_id.
+
+- команда обработана: поездка создана, оффсет коммитится;
+- command_id уже обработан: повтор, поездку не создаем, оффсет коммитится (result="duplicate");
+- любая другая ошибка (битый JSON, валидация, занятый водитель, ошибка БД): сообщение уходит в DLQ с заголовками dlq.*, лог уровня Error, оффсет коммитится, партиция не блокируется;
+- не удалось отправить в DLQ: сообщение не коммитится и обрабатывается заново, чтобы не потерять его.
+
+Ретраев бизнес-обработки нет (п. 5.7): команда, не прошедшая из-за моргнувшей БД, уезжает в DLQ. Что делать с DLQ: разобрать по dlq.reason, устранить причину и положить команду обратно в trip.commands.v1.
+
+## Что сделано
+- gRPC-контракт, сервер с interceptor'ами recover, логирование, трассировка, метрики, health, reflection, GracefulStop
+- Push-гейтвей на gRPC
+- Producer TripCompletedEvent в trip.events.v1
+- Consumer trip.commands.v1 с идемпотентностью и DLQ
+
+## Решения
+- Обязательные поля запроса проверяет gRPC-слой, правила допустимости остаются в домене
+- Idempotency-Key только в HTTP: в таблице маппинга ошибок из задания нет idempotency_conflict
+- Проверка inbox идет до создания поездки: иначе обычный дубль давал бы ложный driver_busy и попадал в DLQ
+
+## Задачи со звездочкой
+- Сквозная трассировка: W3C TraceContext через метаданные gRPC и заголовки Kafka, consumer продолжает трейс продюсера
+- WatchTripPositions: подписка на координаты, у каждого подписчика свой буфер, медленный клиент отключается, поток закрывается по завершению поездки, отвалу клиента и остановке сервиса
