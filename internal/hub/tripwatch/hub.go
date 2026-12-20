@@ -18,10 +18,15 @@ var (
 type Subscription struct {
 	C    <-chan model.Position
 	ch   chan model.Position
+	done chan struct{}
 	hub  *Hub
 	trip uuid.UUID
 	err  error // причина закрытия, пишется под мьютексом хаба до close(ch)
 }
+
+// Закрывается в момент отключения подписчика, раньше, чем читатель разберет накопленный буфер
+// Нужен чтобы закрыть RPC, даже когда читатель застрял в Send
+func (s *Subscription) Done() <-chan struct{} { return s.done }
 
 // Причина закрытия канала, nil когда поездка завершена штатно
 func (s *Subscription) Err() error {
@@ -53,7 +58,7 @@ func (h *Hub) Subscribe(tripID uuid.UUID) (*Subscription, error) {
 		return nil, ErrHubClosed
 	}
 	ch := make(chan model.Position, h.bufSize)
-	s := &Subscription{C: ch, ch: ch, hub: h, trip: tripID}
+	s := &Subscription{C: ch, ch: ch, done: make(chan struct{}), hub: h, trip: tripID}
 	if h.subs[tripID] == nil {
 		h.subs[tripID] = make(map[*Subscription]struct{})
 	}
@@ -119,4 +124,5 @@ func (h *Hub) dropLocked(s *Subscription, err error) {
 	}
 	s.err = err
 	close(s.ch)
+	close(s.done)
 }

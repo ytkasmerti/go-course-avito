@@ -27,7 +27,6 @@ test:
 	go tool cover -func=coverage.out | tail -n 1
 
 test-integration:
-	CGO_ENABLED=1 go test -race -count=1 -tags=integration ./internal/repository/...
 	CGO_ENABLED=1 go test -race -count=1 -tags=integration ./internal/repository/... ./internal/consumer/...
 
 lint:

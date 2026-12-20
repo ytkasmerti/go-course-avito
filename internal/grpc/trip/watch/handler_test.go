@@ -42,11 +42,12 @@ type fixture struct {
 	hub *tripwatch.Hub
 }
 
-func newFixture(t *testing.T, bufSize int) *fixture {
+func newFixture(t *testing.T, bufSize int, opts ...watch.Option) *fixture {
 	t.Helper()
 	uc := NewMockgetUsecase(gomock.NewController(t))
 	hub := tripwatch.New(bufSize)
-	return &fixture{h: watch.New(uc, hub, slog.New(slog.NewJSONHandler(io.Discard, nil))), uc: uc, hub: hub}
+	h := watch.New(uc, hub, slog.New(slog.NewJSONHandler(io.Discard, nil)), opts...)
+	return &fixture{h: h, uc: uc, hub: hub}
 }
 
 func request(id uuid.UUID) *tripv1.WatchTripPositionsRequest {
@@ -66,6 +67,18 @@ func (f *fixture) run(t *testing.T, ctx context.Context, id uuid.UUID, wantSubs 
 	return done
 }
 
+// Ждет завершения RPC, зависший RPC валит тест, а не подвешивает его
+func result(t *testing.T, done <-chan error) error {
+	t.Helper()
+	select {
+	case err := <-done:
+		return err
+	case <-time.After(5 * time.Second):
+		t.Fatal("RPC не закрылся")
+		return nil
+	}
+}
+
 // Проверяет подписку - точки доходят по порядку, при завершении поездки поток закрывается без ошибки
 func TestHandler_DeliversPositionsAndClosesOnFinish(t *testing.T) {
 	f := newFixture(t, 8)
@@ -80,8 +93,31 @@ func TestHandler_DeliversPositionsAndClosesOnFinish(t *testing.T) {
 	require.Equal(t, int64(2), <-sent)
 
 	f.hub.CloseTrip(id)
-	require.NoError(t, <-done)
+	require.NoError(t, result(t, done))
 	require.Zero(t, f.hub.Subscribers(id))
+}
+
+// Проверяет, что точки, накопленные до завершения поездки, клиент успевает получить
+func TestHandler_FinishDeliversBufferedPoints(t *testing.T) {
+	f := newFixture(t, 4)
+	id := uuid.New()
+	f.uc.EXPECT().Do(gomock.Any(), id).Return(activeTrip(id), nil)
+	gate := make(chan struct{})
+	sent := make(chan int64, 2)
+	done := f.run(t, context.Background(), id, 1, func(p *tripv1.Position) error {
+		<-gate
+		sent <- p.GetId()
+		return nil
+	})
+
+	f.hub.Publish(id, model.Position{ID: 1})
+	f.hub.Publish(id, model.Position{ID: 2})
+	f.hub.CloseTrip(id)
+	close(gate)
+
+	require.NoError(t, result(t, done))
+	require.Equal(t, int64(1), <-sent)
+	require.Equal(t, int64(2), <-sent)
 }
 
 // Проверяет что координату получают все подписчики одной поездки
@@ -98,8 +134,8 @@ func TestHandler_AllSubscribersReceive(t *testing.T) {
 	require.Equal(t, int64(7), <-sentB)
 
 	f.hub.CloseTrip(id)
-	require.NoError(t, <-doneA)
-	require.NoError(t, <-doneB)
+	require.NoError(t, result(t, doneA))
+	require.NoError(t, result(t, doneB))
 }
 
 // Проверяет ошибки подписки - подписка снимается, поток не висит
@@ -143,7 +179,7 @@ func TestHandler_ClientDisconnect(t *testing.T) {
 	done := f.run(t, ctx, id, 1, func(*tripv1.Position) error { return nil })
 
 	cancel()
-	require.Equal(t, codes.Canceled, status.Code(<-done))
+	require.Equal(t, codes.Canceled, status.Code(result(t, done)))
 	require.Zero(t, f.hub.Subscribers(id))
 }
 
@@ -155,35 +191,71 @@ func TestHandler_HubClose(t *testing.T) {
 	done := f.run(t, context.Background(), id, 1, func(*tripv1.Position) error { return nil })
 
 	f.hub.Close()
-	require.Equal(t, codes.Unavailable, status.Code(<-done))
+	require.Equal(t, codes.Unavailable, status.Code(result(t, done)))
 	err := f.h.Handle(request(id), &fakeStream{ctx: context.Background()})
 	require.Equal(t, codes.Unavailable, status.Code(err))
 }
 
-// Проверяет медленного клиента - Send застрял, буфер переполнился, подписчик отключен без блокировки публикации
-func TestHandler_SlowClientIsDropped(t *testing.T) {
+// Проверяет медленного клиента - Send застрял, буфер переполнился, RPC закрывается не дожидаясь клиента, а второй подписчик продолжает получать точки
+func TestHandler_SlowClientRPCClosedWhileSendBlocked(t *testing.T) {
 	f := newFixture(t, 1)
+	id := uuid.New()
+	f.uc.EXPECT().Do(gomock.Any(), id).Return(activeTrip(id), nil).Times(2)
+	started, release := make(chan struct{}), make(chan struct{})
+	releaseOnce := sync.OnceFunc(func() { close(release) })
+	t.Cleanup(releaseOnce) // чтобы отправляющая горутина не осталась висеть, если тест упадет
+	var once sync.Once
+	slowDone := f.run(t, context.Background(), id, 1, func(*tripv1.Position) error {
+		once.Do(func() {
+			close(started)
+			<-release // клиент не читает: Send застрял
+		})
+		return nil
+	})
+	sentFast := make(chan int64, 8)
+	fastDone := f.run(t, context.Background(), id, 2, func(p *tripv1.Position) error { sentFast <- p.GetId(); return nil })
+
+	f.hub.Publish(id, model.Position{ID: 1})
+	<-started // медленный забрал первую точку и застрял в Send
+	require.Equal(t, int64(1), <-sentFast)
+	f.hub.Publish(id, model.Position{ID: 2}) // у медленного лежит в буфере
+	require.Equal(t, int64(2), <-sentFast)
+	f.hub.Publish(id, model.Position{ID: 3}) // буфер медленного полон, он отключается, Publish не блокируется
+	require.Equal(t, int64(3), <-sentFast)
+
+	// RPC медленного клиента закрылся, хотя его Send все еще заблокирован
+	require.Equal(t, codes.ResourceExhausted, status.Code(result(t, slowDone)))
+
+	// второй подписчик продолжает получать точки
+	f.hub.Publish(id, model.Position{ID: 4})
+	require.Equal(t, int64(4), <-sentFast)
+	f.hub.CloseTrip(id)
+	require.NoError(t, result(t, fastDone))
+	releaseOnce()
+}
+
+// Проверяет завершение поездки при застрявшем Send, накопленное не досылается бесконечно, RPC закрывается после drainTimeout
+func TestHandler_FinishClosesRPCWhileSendBlocked(t *testing.T) {
+	f := newFixture(t, 2, watch.WithDrainTimeout(50*time.Millisecond))
 	id := uuid.New()
 	f.uc.EXPECT().Do(gomock.Any(), id).Return(activeTrip(id), nil)
 	started, release := make(chan struct{}), make(chan struct{})
+	releaseOnce := sync.OnceFunc(func() { close(release) })
+	t.Cleanup(releaseOnce)
 	var once sync.Once
-	var sent []int64 // пишет только обработчик, читаем после его завершения
-	done := f.run(t, context.Background(), id, 1, func(p *tripv1.Position) error {
+	done := f.run(t, context.Background(), id, 1, func(*tripv1.Position) error {
 		once.Do(func() {
 			close(started)
-			<-release // клиент не читает - Send застрял
+			<-release
 		})
-		sent = append(sent, p.GetId())
 		return nil
 	})
 
 	f.hub.Publish(id, model.Position{ID: 1})
-	<-started                                // обработчик забрал первую точку и застрял в Send
-	f.hub.Publish(id, model.Position{ID: 2}) // лежит в буфере
-	f.hub.Publish(id, model.Position{ID: 3}) // буфер полный, подписчик отключается
-	close(release)
+	<-started
+	f.hub.Publish(id, model.Position{ID: 2})
+	f.hub.CloseTrip(id)
 
-	require.Equal(t, codes.ResourceExhausted, status.Code(<-done))
-	require.Equal(t, []int64{1, 2}, sent)
-	require.Zero(t, f.hub.Subscribers(id))
+	require.NoError(t, result(t, done)) // RPC закрылся после drainTimeout, Send при этом все еще заблокирован
+	releaseOnce()
 }

@@ -7,6 +7,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/twmb/franz-go/pkg/kadm"
 	"github.com/twmb/franz-go/pkg/kgo"
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
@@ -35,37 +36,54 @@ const (
 	maxParallelPartitions = 8 // ограничение параллелизма, не больше восьми сразу
 	retryPause            = time.Second
 	commitTimeout         = 5 * time.Second
+	lagTimeout            = 3 * time.Second
 )
 
+// Клиент брокера, позволяет проверять остановку без брокера
+type client interface {
+	PollRecords(ctx context.Context, maxPollRecords int) kgo.Fetches
+	CommitRecords(ctx context.Context, rs ...*kgo.Record) error
+	AllowRebalance()
+	Close()
+}
+
+// Лаг группы по данным брокера
+type lagReader interface {
+	TotalLag(ctx context.Context) (int64, error)
+}
+
+// Лаг как разница между концом топика и закоммиченными offset группы, считает брокер
+type brokerLag struct {
+	adm   *kadm.Client
+	group string
+}
+
+func (l brokerLag) TotalLag(ctx context.Context) (int64, error) {
+	lags, err := l.adm.Lag(ctx, l.group)
+	if err != nil {
+		return 0, fmt.Errorf("fetch group lag: %w", err)
+	}
+	described, ok := lags[l.group]
+	if !ok {
+		return 0, fmt.Errorf("group %s not found", l.group)
+	}
+	if err := described.Error(); err != nil {
+		return 0, fmt.Errorf("calculate group lag: %w", err)
+	}
+	return described.Lag.Total(), nil
+}
+
 type Consumer struct {
-	cl     *kgo.Client
+	cl     client
+	lag    lagReader
 	log    *slog.Logger
 	topic  string
 	tracer trace.Tracer
 	cancel context.CancelFunc
 	done   chan struct{}
-
-	mu  sync.Mutex
-	lag map[int32]int64 // партиция - сколько сообщений за последним обработанным по данным последнего fetch
 }
 
 func NewConsumer(brokers []string, group, topic string, log *slog.Logger) (*Consumer, error) {
-	c := &Consumer{
-		log:    log,
-		topic:  topic,
-		tracer: otel.Tracer("trip-service/kafka"),
-		done:   make(chan struct{}),
-		lag:    make(map[int32]int64),
-	}
-	_, err := otel.Meter("trip-service/kafka").Int64ObservableGauge("tripgo.consumer.lag",
-		metric.WithDescription("Messages not yet read from the topic"),
-		metric.WithInt64Callback(func(_ context.Context, o metric.Int64Observer) error {
-			o.Observe(c.totalLag())
-			return nil
-		}))
-	if err != nil {
-		return nil, fmt.Errorf("init consumer lag metric: %w", err)
-	}
 	cl, err := kgo.NewClient(
 		kgo.SeedBrokers(brokers...),
 		kgo.ConsumerGroup(group),
@@ -73,14 +91,48 @@ func NewConsumer(brokers []string, group, topic string, log *slog.Logger) (*Cons
 		kgo.ConsumeResetOffset(kgo.NewOffset().AtStart()), // новая группа читает с начала, команды до первого старта не теряются
 		kgo.DisableAutoCommit(),                           // оффсет коммитим сами и только после обработки
 		kgo.BlockRebalanceOnPoll(),                        // ребаланс не начнется, пока партиции обрабатываются и коммитятся
-		kgo.OnPartitionsRevoked(c.dropLag),
-		kgo.OnPartitionsLost(c.dropLag),
 	)
 	if err != nil {
 		return nil, fmt.Errorf("create kafka consumer: %w", err)
 	}
-	c.cl = cl
+	c, err := newConsumer(cl, brokerLag{adm: kadm.NewClient(cl), group: group}, topic, log, otel.GetMeterProvider())
+	if err != nil {
+		cl.Close()
+		return nil, err
+	}
 	return c, nil
+}
+
+func newConsumer(cl client, lag lagReader, topic string, log *slog.Logger, mp metric.MeterProvider) (*Consumer, error) {
+	c := &Consumer{
+		cl:     cl,
+		lag:    lag,
+		log:    log,
+		topic:  topic,
+		tracer: otel.Tracer("trip-service/kafka"),
+		done:   make(chan struct{}),
+	}
+	_, err := mp.Meter("trip-service/kafka").Int64ObservableGauge("tripgo.consumer.lag",
+		metric.WithDescription("Group lag: topic end offsets minus committed offsets"),
+		metric.WithInt64Callback(c.observeLag))
+	if err != nil {
+		return nil, fmt.Errorf("init consumer lag metric: %w", err)
+	}
+	return c, nil
+}
+
+// Лаг берется у брокера, поэтому уменьшается только после коммита и виден даже до чтения первой команды
+// Если брокер не ответил, значение не отдаем, чтобы не показывать устаревшее
+func (c *Consumer) observeLag(ctx context.Context, o metric.Int64Observer) error {
+	ctx, cancel := context.WithTimeout(ctx, lagTimeout)
+	defer cancel()
+	total, err := c.lag.TotalLag(ctx)
+	if err != nil {
+		c.log.WarnContext(ctx, "consumer lag unavailable", slog.Any("err", err))
+		return nil
+	}
+	o.Observe(total)
+	return nil
 }
 
 // Запускает цикл чтения в фоне, останавливается по Shutdown
@@ -97,13 +149,27 @@ func (c *Consumer) Start(ctx context.Context, handle HandlerFunc) {
 // Дорабатывает текущие сообщения и выходит из группы, по истечении ctx не ждет
 func (c *Consumer) Shutdown(ctx context.Context) error {
 	c.cancel()
-	defer c.cl.Close()
+	var err error
 	select {
 	case <-c.done:
-		return nil
 	case <-ctx.Done():
-		return fmt.Errorf("stop commands consumer: %w", ctx.Err())
+		err = fmt.Errorf("stop commands consumer: %w", ctx.Err())
 	}
+	// Ребаланс разблокируем до закрытия, пока воркеры заняты, Close ждал бы AllowRebalance и держал остановку
+	c.cl.AllowRebalance()
+	closed := make(chan struct{})
+	go func() {
+		c.cl.Close()
+		close(closed)
+	}()
+	select {
+	case <-closed:
+	case <-ctx.Done():
+		if err == nil {
+			err = fmt.Errorf("close commands consumer: %w", ctx.Err())
+		}
+	}
+	return err
 }
 
 func (c *Consumer) run(ctx context.Context, handle HandlerFunc) {
@@ -148,7 +214,6 @@ func (c *Consumer) processPartition(ctx context.Context, p kgo.FetchTopicPartiti
 			break
 		}
 		last = rec
-		c.setLag(p.Partition, max(0, p.HighWatermark-rec.Offset-1))
 	}
 	if last == nil {
 		return
@@ -211,30 +276,5 @@ func toMessage(rec *kgo.Record) Message {
 	return Message{
 		Topic: rec.Topic, Partition: rec.Partition, Offset: rec.Offset,
 		Key: rec.Key, Value: rec.Value, Headers: headers,
-	}
-}
-
-func (c *Consumer) setLag(partition int32, lag int64) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	c.lag[partition] = lag
-}
-
-func (c *Consumer) totalLag() int64 {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	var total int64
-	for _, l := range c.lag {
-		total += l
-	}
-	return total
-}
-
-// Отданные другому члену группы партиции не считаем
-func (c *Consumer) dropLag(_ context.Context, _ *kgo.Client, revoked map[string][]int32) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	for _, p := range revoked[c.topic] {
-		delete(c.lag, p)
 	}
 }

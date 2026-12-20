@@ -51,6 +51,12 @@ func TestHub_SlowSubscriberDroppedOthersUnaffected(t *testing.T) {
 	_, open := <-slow.C
 	require.False(t, open)
 	require.ErrorIs(t, slow.Err(), tripwatch.ErrSlowConsumer)
+	// Done закрылся сразу при переполнении, а не когда буфер дочитан
+	select {
+	case <-slow.Done():
+	default:
+		t.Fatal("Done не закрыт после отключения")
+	}
 	require.Equal(t, 1, h.Subscribers(id)) // быстрый остался
 }
 
@@ -118,4 +124,22 @@ func TestHub_ConcurrentUse(t *testing.T) {
 	wg.Wait()
 	h.CloseTrip(id)
 	require.Zero(t, h.Subscribers(id))
+}
+
+// Проверяет что Done закрывается в момент отключения, а не после чтения накопленного буфера
+func TestHub_DoneClosedBeforeBufferIsRead(t *testing.T) {
+	h := tripwatch.New(2)
+	id := uuid.New()
+	s := subscribe(t, h, id)
+	h.Publish(id, pos(1))
+	h.Publish(id, pos(2))
+	h.Publish(id, pos(3)) // переполнение
+
+	select {
+	case <-s.Done():
+	default:
+		t.Fatal("Done не закрыт")
+	}
+	require.ErrorIs(t, s.Err(), tripwatch.ErrSlowConsumer)
+	require.Len(t, s.C, 2) // накопленное при этом еще не прочитано
 }
