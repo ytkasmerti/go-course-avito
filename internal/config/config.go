@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"strconv"
+	"strings"
 	"time"
 )
 
@@ -25,9 +26,17 @@ type Config struct {
 	PositionStaleAfter      time.Duration
 	PositionWorkers         int
 	PositionQueueSize       int
-	PushHTTPURL             string
+	GRPCAddr                string
+	PushGRPCAddr            string
 	PushRequestTimeout      time.Duration
 	PositionScanBatchSize   int
+	BrokerBrokers           []string
+	TripEventsTopic         string
+	BrokerPublishTimeout    time.Duration
+	TripCommandsTopic       string
+	TripCommandsDLQTopic    string
+	ConsumerGroup           string
+	WatchBufferSize         int
 }
 
 func Load() (*Config, error) {
@@ -46,9 +55,9 @@ func Load() (*Config, error) {
 		return nil, fmt.Errorf("LOG_LEVEL is required")
 	}
 
-	pushURL := os.Getenv("PUSH_HTTP_URL")
-	if pushURL == "" {
-		return nil, fmt.Errorf("PUSH_HTTP_URL is required")
+	pushAddr := os.Getenv("PUSH_GRPC_ADDR")
+	if pushAddr == "" {
+		return nil, fmt.Errorf("PUSH_GRPC_ADDR is required")
 	}
 
 	shutdownTimeout, err := time.ParseDuration(os.Getenv("SHUTDOWN_TIMEOUT"))
@@ -131,6 +140,29 @@ func Load() (*Config, error) {
 		return nil, err
 	}
 
+	grpcAddr := envString("GRPC_ADDR", ":9091")
+
+	brokers := envList("BROKER_BROKERS")
+	if len(brokers) == 0 {
+		return nil, fmt.Errorf("BROKER_BROKERS is required")
+	}
+
+	eventsTopic := envString("TRIP_EVENTS_TOPIC", "trip.events.v1")
+
+	publishTimeout, err := envDuration("BROKER_PUBLISH_TIMEOUT", 3*time.Second)
+	if err != nil {
+		return nil, err
+	}
+
+	commandsTopic := envString("TRIP_COMMANDS_TOPIC", "trip.commands.v1")
+	commandsDLQTopic := envString("TRIP_COMMANDS_DLQ_TOPIC", "trip.commands.v1.dlq")
+	consumerGroup := envString("CONSUMER_GROUP", "trip-service")
+
+	watchBuffer, err := envInt("TRIP_WATCH_BUFFER_SIZE", 64)
+	if err != nil {
+		return nil, err
+	}
+
 	cfg := &Config{
 		HTTPAddr:                httpAddr,
 		DatabaseURL:             dbURL,
@@ -149,9 +181,17 @@ func Load() (*Config, error) {
 		PositionStaleAfter:      staleAfter,
 		PositionWorkers:         workers,
 		PositionQueueSize:       queueSize,
-		PushHTTPURL:             pushURL,
+		GRPCAddr:                grpcAddr,
+		PushGRPCAddr:            pushAddr,
 		PushRequestTimeout:      pushTimeout,
 		PositionScanBatchSize:   scanBatchSize,
+		BrokerBrokers:           brokers,
+		TripEventsTopic:         eventsTopic,
+		BrokerPublishTimeout:    publishTimeout,
+		TripCommandsTopic:       commandsTopic,
+		TripCommandsDLQTopic:    commandsDLQTopic,
+		ConsumerGroup:           consumerGroup,
+		WatchBufferSize:         watchBuffer,
 	}
 
 	if err := cfg.validate(); err != nil {
@@ -177,6 +217,7 @@ func (c *Config) validate() error {
 		{"POSITION_CHECK_INTERVAL", c.PositionCheckInterval},
 		{"POSITION_STALE_AFTER", c.PositionStaleAfter},
 		{"PUSH_REQUEST_TIMEOUT", c.PushRequestTimeout},
+		{"BROKER_PUBLISH_TIMEOUT", c.BrokerPublishTimeout},
 	}
 
 	for _, d := range durations {
@@ -210,6 +251,15 @@ func (c *Config) validate() error {
 		return fmt.Errorf("POSITION_SCAN_BATCH_SIZE must be > 0, got %d", c.PositionScanBatchSize)
 	}
 
+	// franz-go не принимает таймаут доставки меньше секунды
+	if c.BrokerPublishTimeout < time.Second {
+		return fmt.Errorf("BROKER_PUBLISH_TIMEOUT must be >= 1s, got %s", c.BrokerPublishTimeout)
+	}
+
+	if c.WatchBufferSize <= 0 {
+		return fmt.Errorf("TRIP_WATCH_BUFFER_SIZE must be > 0, got %d", c.WatchBufferSize)
+	}
+
 	return nil
 }
 
@@ -235,4 +285,22 @@ func envInt(name string, def int) (int, error) {
 		return 0, fmt.Errorf("parse %s: %w", name, err)
 	}
 	return n, nil
+}
+
+func envString(name, def string) string {
+	if v := os.Getenv(name); v != "" {
+		return v
+	}
+	return def
+}
+
+// Список через запятую, BROKER_BROKERS=host1:9092,host2:9092
+func envList(name string) []string {
+	var res []string
+	for _, p := range strings.Split(os.Getenv(name), ",") {
+		if p = strings.TrimSpace(p); p != "" {
+			res = append(res, p)
+		}
+	}
+	return res
 }

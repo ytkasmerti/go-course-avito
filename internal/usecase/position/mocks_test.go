@@ -244,3 +244,39 @@ func (mr *MockpositionMetricsMockRecorder) IncPositionSaved(ctx any) *gomock.Cal
 	mr.mock.ctrl.T.Helper()
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "IncPositionSaved", reflect.TypeOf((*MockpositionMetrics)(nil).IncPositionSaved), ctx)
 }
+
+// MockpositionPublisher is a mock of positionPublisher interface.
+type MockpositionPublisher struct {
+	ctrl     *gomock.Controller
+	recorder *MockpositionPublisherMockRecorder
+	isgomock struct{}
+}
+
+// MockpositionPublisherMockRecorder is the mock recorder for MockpositionPublisher.
+type MockpositionPublisherMockRecorder struct {
+	mock *MockpositionPublisher
+}
+
+// NewMockpositionPublisher creates a new mock instance.
+func NewMockpositionPublisher(ctrl *gomock.Controller) *MockpositionPublisher {
+	mock := &MockpositionPublisher{ctrl: ctrl}
+	mock.recorder = &MockpositionPublisherMockRecorder{mock}
+	return mock
+}
+
+// EXPECT returns an object that allows the caller to indicate expected use.
+func (m *MockpositionPublisher) EXPECT() *MockpositionPublisherMockRecorder {
+	return m.recorder
+}
+
+// Publish mocks base method.
+func (m *MockpositionPublisher) Publish(tripID uuid.UUID, p model.Position) {
+	m.ctrl.T.Helper()
+	m.ctrl.Call(m, "Publish", tripID, p)
+}
+
+// Publish indicates an expected call of Publish.
+func (mr *MockpositionPublisherMockRecorder) Publish(tripID, p any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "Publish", reflect.TypeOf((*MockpositionPublisher)(nil).Publish), tripID, p)
+}

@@ -1,10 +1,12 @@
 package finish_test
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"log/slog"
 	"testing"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/require"
@@ -15,12 +17,13 @@ import (
 	uc "github.com/ytkasmerti/go-course-avito/internal/usecase/trip/finish"
 )
 
-var testLog = slog.New(slog.DiscardHandler)
-
 type fixture struct {
-	uc      *uc.Usecase
-	repo    *MocktripRepository
-	metrics *MockbusinessMetrics
+	uc       *uc.Usecase
+	repo     *MocktripRepository
+	metrics  *MockbusinessMetrics
+	events   *MockeventPublisher
+	watchers *MockwatcherCloser
+	logs     *bytes.Buffer
 }
 
 func newFixture(t *testing.T) *fixture {
@@ -32,10 +35,13 @@ func newFixture(t *testing.T) *fixture {
 		AnyTimes()
 
 	f := &fixture{
-		repo:    NewMocktripRepository(ctrl),
-		metrics: NewMockbusinessMetrics(ctrl),
+		repo:     NewMocktripRepository(ctrl),
+		metrics:  NewMockbusinessMetrics(ctrl),
+		events:   NewMockeventPublisher(ctrl),
+		watchers: NewMockwatcherCloser(ctrl),
+		logs:     &bytes.Buffer{},
 	}
-	f.uc = uc.New(f.repo, tx, f.metrics, testLog)
+	f.uc = uc.New(f.repo, tx, f.metrics, f.events, f.watchers, slog.New(slog.NewJSONHandler(f.logs, nil)))
 	return f
 }
 
@@ -53,6 +59,8 @@ func TestUsecase_Finish_Success(t *testing.T) {
 	// в репозиторий уходит время, которое выставил домен, а не now из БД
 	f.repo.EXPECT().SaveFinished(gomock.Any(), id, gomock.Any()).Return(finished, nil)
 	f.metrics.EXPECT().IncCompleted(gomock.Any())
+	f.events.EXPECT().PublishTripCompleted(gomock.Any(), finished).Return(nil)
+	f.watchers.EXPECT().CloseTrip(finished.ID)
 
 	got, err := f.uc.Do(context.Background(), id)
 	require.NoError(t, err)
@@ -110,4 +118,44 @@ func TestUsecase_Finish_RepoErrors(t *testing.T) {
 		_, err := f.uc.Do(context.Background(), id)
 		require.ErrorIs(t, err, boom)
 	})
+}
+
+// проверяет что ошибка публикации не откатывает завершение, клиент получает поездку, ошибка уходит в лог уровня Error
+func TestUsecase_Finish_PublishErrorDoesNotFailRequest(t *testing.T) {
+	f := newFixture(t)
+	id := uuid.New()
+	finished := tripWith(id, domaintrip.StatusCompleted)
+	f.repo.EXPECT().GetByID(gomock.Any(), id).Return(tripWith(id, domaintrip.StatusActive), nil)
+	f.repo.EXPECT().SaveFinished(gomock.Any(), id, gomock.Any()).Return(finished, nil)
+	f.metrics.EXPECT().IncCompleted(gomock.Any())
+	f.events.EXPECT().PublishTripCompleted(gomock.Any(), finished).Return(errors.New("broker down"))
+	f.watchers.EXPECT().CloseTrip(id)
+
+	got, err := f.uc.Do(context.Background(), id)
+	require.NoError(t, err)
+	require.Same(t, finished, got)
+	require.Contains(t, f.logs.String(), `"level":"ERROR"`)
+	require.Contains(t, f.logs.String(), "broker down")
+}
+
+// проверяет, что отмена запроса клиентом после записи в БД не обрывает публикацию события
+func TestUsecase_Finish_PublishSurvivesRequestCancel(t *testing.T) {
+	f := newFixture(t)
+	id := uuid.New()
+	ctx, cancel := context.WithCancel(context.Background())
+	finished := tripWith(id, domaintrip.StatusCompleted)
+	f.repo.EXPECT().GetByID(gomock.Any(), id).Return(tripWith(id, domaintrip.StatusActive), nil)
+	f.repo.EXPECT().SaveFinished(gomock.Any(), id, gomock.Any()).DoAndReturn(
+		func(context.Context, uuid.UUID, time.Time) (*model.Trip, error) {
+			cancel() // клиент оборвал запрос после записи в БД
+			return finished, nil
+		})
+	f.metrics.EXPECT().IncCompleted(gomock.Any())
+	f.events.EXPECT().PublishTripCompleted(gomock.Any(), finished).DoAndReturn(
+		func(ctx context.Context, _ *model.Trip) error { return ctx.Err() })
+	f.watchers.EXPECT().CloseTrip(id)
+
+	_, err := f.uc.Do(ctx, id)
+	require.NoError(t, err)
+	require.NotContains(t, f.logs.String(), "publish trip completed event failed")
 }
